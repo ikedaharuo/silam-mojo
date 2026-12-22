@@ -1,4 +1,5 @@
 module chem_dep_cbm5_SOA
+  use, intrinsic :: iso_c_binding
   !
   ! This module contains full description of the DMAT-based SOx chemistry and deposition.
   ! To be exact, there is a description of the SO2 and SO4=, removal computation - both
@@ -17,6 +18,7 @@ module chem_dep_cbm5_SOA
   !
   use cbm5_SOA_interface
   use cocktail_basic
+  use cbm5_SOA_Global, only : fix, rconst
   use cbm5_SOA_Parameters !R.H. 10Jan2018 for adjusting the accuracy for different species!
   !$use omp_lib
 
@@ -81,10 +83,223 @@ module chem_dep_cbm5_SOA
   integer, private, pointer :: ind_tempr, ind_press, ind_cloud_covr, ind_spec_hum
   integer, private, save :: iNO, iXO2, iHO2 !NOTE: SOA specific
 
+  ! GPU port test harness: dump real per-cell solver inputs/outputs of one chemistry call.
+  ! Controlled by env SILAM_CB5_DUMP_CALL (1-based call number) and SILAM_CB5_DUMP_FILE.
+  public cb5_dump_control
+  logical, private, save :: cb5_dump_now = .false., cb5_dump_header = .false.
+  integer, private, save :: cb5_dump_unit = -1, cb5_dump_icall = 0, cb5_dump_target = -2
+  integer, dimension(4), private, save :: cb5_dump_targets = -1
+
+  ! ---------------- GPU solver (silam-gpu libcb5, Mojo): env SILAM_GPU_CHEM=1 ----------------
+  ! transform_maps runs in two passes: pass 1 packs every cell (transform_cbm5_SOA with gpu_icell),
+  ! cb5_gpu_run integrates all cells on the GPU, pass 2 unpacks (cb5_gpu_unpack_cell).
+  public fu_cb5_gpu_wanted, cb5_gpu_setup, cb5_gpu_run, cb5_gpu_unpack_cell
+  include 'cbm5_SOA_gpu_nphoto.inc'
+  integer, private, save :: gpu_wanted = -1
+  type(c_ptr), private, save :: gpu_h = c_null_ptr
+  integer, private, save :: gpu_nmax = 0
+  real(c_float), private, pointer, save :: g_conc(:,:) => null(), g_fix(:,:) => null(), &
+       & g_met(:,:) => null(), g_photo(:,:) => null(), g_hst(:) => null(), g_vol(:) => null()
+  integer(c_int32_t), private, pointer, save :: g_stat(:) => null()
+  real(c_double), private, pointer, save :: g_gsum(:) => null()
+  interface
+    function c_cb5_create(nmax) bind(C, name='cb5_create') result(h)
+      import :: c_ptr, c_int64_t
+      integer(c_int64_t), value :: nmax
+      type(c_ptr) :: h
+    end function
+    function c_cb5_host_ptr(h, which) bind(C, name='cb5_host_ptr') result(p)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h
+      integer(c_int32_t), value :: which
+      type(c_ptr) :: p
+    end function
+    function c_cb5_set_params(h, atol, rtol, hmin, asoa, bsoa, ivoc, ifmt) bind(C, name='cb5_set_params') result(r)
+      import :: c_ptr, c_float, c_int32_t
+      type(c_ptr), value :: h
+      real(c_float), dimension(*) :: atol, rtol
+      real(c_float), value :: hmin, asoa, bsoa, ivoc, ifmt
+      integer(c_int32_t) :: r
+    end function
+    function c_cb5_run_pinned(h, n, dt) bind(C, name='cb5_run_pinned') result(r)
+      import :: c_ptr, c_int64_t, c_float, c_int32_t
+      type(c_ptr), value :: h
+      integer(c_int64_t), value :: n
+      real(c_float), value :: dt
+      integer(c_int32_t) :: r
+    end function
+    function c_cb5_nvar() bind(C, name='cb5_nvar') result(r)
+      import :: c_int32_t
+      integer(c_int32_t) :: r
+    end function
+    function c_cb5_nphoto() bind(C, name='cb5_nphoto') result(r)
+      import :: c_int32_t
+      integer(c_int32_t) :: r
+    end function
+  end interface
+
 
 CONTAINS
 
 
+
+  !************************************************************************************
+
+  logical function fu_cb5_gpu_wanted()
+    implicit none
+    character(len=32) :: chEnv
+    integer :: istat
+    if (gpu_wanted < 0) then
+      gpu_wanted = 0
+      call get_environment_variable('SILAM_GPU_CHEM', chEnv, status=istat)
+      if (istat == 0 .and. trim(chEnv) == '1') gpu_wanted = 1
+      if (gpu_wanted == 1) call msg('CB5_SOA chemistry: GPU solver (silam-gpu libcb5) requested')
+    endif
+    fu_cb5_gpu_wanted = (gpu_wanted == 1)
+  end function fu_cb5_gpu_wanted
+
+  !************************************************************************************
+
+  subroutine cb5_gpu_setup(rules, ncells)
+    ! Create the GPU solver for ncells cells (once) and map its pinned host arrays
+    implicit none
+    type(Tchem_rules_cbm5_SOA), intent(in) :: rules
+    integer, intent(in) :: ncells
+    integer(c_int32_t) :: r
+    real(c_float), dimension(num_species_cbm5_SOA) :: atol, rtol
+    if (c_associated(gpu_h) .and. ncells <= gpu_nmax) return
+    if (c_associated(gpu_h)) then
+      call set_error('GPU solver already created for fewer cells', 'cb5_gpu_setup')
+      return
+    endif
+    if (c_cb5_nvar() /= num_species_cbm5_SOA .or. c_cb5_nphoto() /= gpu_nphoto_expected) then
+      call msg('GPU lib nvar, nphoto:', int(c_cb5_nvar()), int(c_cb5_nphoto()))
+      call set_error('GPU library does not match this cbm5_SOA mechanism', 'cb5_gpu_setup')
+      return
+    endif
+    gpu_h = c_cb5_create(int(ncells, c_int64_t))
+    gpu_nmax = ncells
+    call c_f_pointer(c_cb5_host_ptr(gpu_h, 0_c_int32_t), g_conc, [ncells, num_species_cbm5_SOA])
+    call c_f_pointer(c_cb5_host_ptr(gpu_h, 1_c_int32_t), g_fix, [ncells, num_fixed_cbm5_SOA])
+    call c_f_pointer(c_cb5_host_ptr(gpu_h, 2_c_int32_t), g_met, [ncells, 5])
+    call c_f_pointer(c_cb5_host_ptr(gpu_h, 3_c_int32_t), g_photo, [ncells, gpu_nphoto_expected])
+    call c_f_pointer(c_cb5_host_ptr(gpu_h, 4_c_int32_t), g_hst, [ncells])
+    call c_f_pointer(c_cb5_host_ptr(gpu_h, 5_c_int32_t), g_vol, [ncells])
+    call c_f_pointer(c_cb5_host_ptr(gpu_h, 6_c_int32_t), g_stat, [ncells])
+    call c_f_pointer(c_cb5_host_ptr(gpu_h, 7_c_int32_t), g_gsum, [num_species_cbm5_SOA])
+    atol = rules%kpp_atol
+    rtol = rules%kpp_rtol
+    r = c_cb5_set_params(gpu_h, atol, rtol, 1.0e-3_c_float, rules%ASOA_aging, rules%BSOA_aging, &
+                       & rules%IVOC_aging, rules%ifMTprods)
+    if (r /= 0) call set_error('cb5_set_params failed', 'cb5_gpu_setup')
+    call msg('CB5_SOA GPU solver created, cells:', ncells)
+  end subroutine cb5_gpu_setup
+
+  !************************************************************************************
+
+  subroutine cb5_gpu_run(ncells, timestep_sec, garbage_mass)
+    ! Integrate all packed cells; add the integrator garbage (moles) to garbage_mass(1:num_species)
+    implicit none
+    integer, intent(in) :: ncells
+    real, intent(in) :: timestep_sec
+    real, dimension(:), intent(inout) :: garbage_mass
+    integer(c_int32_t) :: r
+    r = c_cb5_run_pinned(gpu_h, int(ncells, c_int64_t), real(timestep_sec, c_float))
+    if (r /= 0) then
+      call set_error('GPU chemistry solver failed', 'cb5_gpu_run')
+      return
+    endif
+    garbage_mass(1:num_species_cbm5_SOA) = garbage_mass(1:num_species_cbm5_SOA) + &
+                                         & real(g_gsum(1:num_species_cbm5_SOA) / mol2molec)
+  end subroutine cb5_gpu_run
+
+  !************************************************************************************
+
+  subroutine pack_photo(icell, photo)
+    use photolysis
+    implicit none
+    integer, intent(in) :: icell
+    real(precision_cbm5_SOA), dimension(:), intent(in) :: photo
+    include 'cbm5_SOA_gpu_photo.inc'
+  end subroutine pack_photo
+
+  !************************************************************************************
+
+  subroutine cb5_gpu_unpack_cell(vSp, garbage, h_start, icell, print_it)
+    ! Pass 2: what transform_cbm5_SOA does after the rosenbrock call, with the GPU result.
+    ! The integrator garbage itself is summed on the GPU (cb5_gpu_run).
+    implicit none
+    real(precision_cbm5_SOA), dimension(:), intent(inout) :: vSp
+    real, dimension(:), intent(inout) :: garbage
+    real, intent(inout) :: h_start
+    integer, intent(in) :: icell
+    logical, intent(out) :: print_it
+    real, dimension(num_species_cbm5_SOA) :: garbage_local
+    integer :: i, ierr
+
+    print_it = .false.
+    vSp(1:num_species_cbm5_SOA) = g_conc(icell, 1:num_species_cbm5_SOA) / mol2molec
+    garbage_local = 0.0
+    do i = 1, num_species_cbm5_SOA
+      if (vSp(i) < 0.) then
+        if (vSp(i) > -1e-11) then
+          call msg('Concentration between -1e-11 and 0.0 after chemistry'+ &
+                 & fu_str(species_cbm5_SOA(i)),vSp(i))
+        else if (vSp(i) > -1e-9) then
+          call msg('Concentration between -1e-9 and -1e-11 after chemistry'+ &
+                 & fu_str(species_cbm5_SOA(i)),vSp(i))
+        else if (vSp(i) > -1e-8) then
+          call msg_warning('Concentration between -1e-8 and -1e-9 after chemistry, species:' + &
+                         & fu_str(species_cbm5_SOA(i)) + '_' + fu_str(vSp(i)), &
+                         & 'transform_cbm5_SOA')
+        else
+          call msg_warning('Something somewhere went terribly wrong...(iSp,vSp)'+ &
+                         & fu_str(species_cbm5_SOA(i)) + '_' + fu_str(vSp(i)), &
+                         & 'transform_cbm5_SOA')
+        end if
+        print_it = .true.
+        garbage_local(i) = garbage_local(i) + vSp(i)
+        vSp(i) = 0.0
+      end if
+    end do
+    garbage(1:num_species_cbm5_SOA) = garbage(1:num_species_cbm5_SOA) + garbage_local(1:num_species_cbm5_SOA)
+    ierr = g_stat(icell)
+    if (ierr < 0) then
+      call msg_warning('The GPU integrator had an error:' + fu_str(ierr), 'cb5_gpu_unpack_cell')
+      call msg('h_start on entry:', h_start)
+      call set_error('The integrator had an error', 'cb5_gpu_unpack_cell')
+      print_it = .true.
+    endif
+    h_start = g_hst(icell)
+  end subroutine cb5_gpu_unpack_cell
+
+  !************************************************************************************
+
+  subroutine cb5_dump_control()
+    ! Called once per transform_maps (forward) from the serial part
+    implicit none
+    character(len=512) :: chEnv
+    integer :: istat
+    if (cb5_dump_target == -2) then
+      cb5_dump_target = -1
+      call get_environment_variable('SILAM_CB5_DUMP_CALL', chEnv, status=istat)
+      if (istat == 0) read(chEnv, *, iostat=istat) cb5_dump_targets
+    endif
+    cb5_dump_icall = cb5_dump_icall + 1
+    if (cb5_dump_now) then
+      close(cb5_dump_unit)
+      cb5_dump_now = .false.
+      call msg('CB5 dump closed after call', cb5_dump_icall - 1)
+    endif
+    if (any(cb5_dump_targets == cb5_dump_icall)) then
+      call get_environment_variable('SILAM_CB5_DUMP_FILE', chEnv)
+      open(newunit=cb5_dump_unit, file=trim(chEnv)//'_'//trim(fu_str(cb5_dump_icall))//'.bin', &
+         & access='stream', form='unformatted', status='replace')
+      cb5_dump_now = .true.
+      cb5_dump_header = .false.
+      call msg('CB5 dump started at call', cb5_dump_icall)
+    endif
+  end subroutine cb5_dump_control
 
   !************************************************************************************
 
@@ -366,9 +581,11 @@ CONTAINS
 
   !***********************************************************************
   subroutine transform_cbm5_SOA(vSp, tla_cell, photo, rules, metdat, timestep_sec, garbage, &
-                               & zenith_cos, lat, h_start, now, print_it)
+                               & zenith_cos, lat, h_start, now, print_it, gpu_icell, gpu_vol)
 
     implicit none
+    integer, intent(in), optional :: gpu_icell   ! GPU pass 1: pack this cell instead of integrating
+    real, intent(in), optional :: gpu_vol        ! cell volume, for the garbage sum on the GPU
     real(precision_cbm5_SOA), dimension(:), intent(inout) :: vSp
     real, dimension(:), pointer :: tla_cell
     real(precision_cbm5_SOA), dimension(:), intent(in) :: photo
@@ -401,6 +618,8 @@ CONTAINS
     !real, dimension(num_species_cbm5_SOA) :: atol, rtol
 
     integer :: ierr
+    real(precision_cbm5_SOA), dimension(num_species_cbm5_SOA) :: vSp_dump_in
+    real :: h_dump_in
 
     if (associated(tla_cell)) then  !! Store TLA part
         tla_cell(1:num_species_cbm5_SOA)  = vSp(1:num_species_cbm5_SOA)
@@ -557,6 +776,7 @@ CONTAINS
     endif
     !END: Next are specific to SOA only.
 
+    if (.not. present(gpu_icell)) &   ! the GPU computes the rates itself
     call set_rates_cbm5_SOA(photo, tempr, cAir, fPressure, cH2O&
                              &, SOA_b, rules%ASOA_aging, rules%BSOA_aging, rules%IVOC_aging, rules%ifMTprods&
     !                         &, rules%MCF_factor&
@@ -571,6 +791,25 @@ CONTAINS
 !    garbage(1:num_species_cbm5_SOA) = garbage(1:num_species_cbm5_SOA)*mol2molec
     garbage_local = 0.0
 
+    if (present(gpu_icell)) then
+      g_conc(gpu_icell, 1:num_species_cbm5_SOA) = vSp(1:num_species_cbm5_SOA)
+      g_fix(gpu_icell, 1:num_fixed_cbm5_SOA) = fix(1:num_fixed_cbm5_SOA)
+      g_met(gpu_icell, 1) = tempr
+      g_met(gpu_icell, 2) = cAir
+      g_met(gpu_icell, 3) = fPressure
+      g_met(gpu_icell, 4) = cH2O
+      g_met(gpu_icell, 5) = SOA_b
+      call pack_photo(gpu_icell, photo)
+      g_hst(gpu_icell) = kpp_rcntrl(3)
+      g_vol(gpu_icell) = gpu_vol
+      vSp(:) = vSp(:) / mol2molec    ! as after the integration (pass 2 replaces 1:num_species)
+      return
+    endif
+    if (cb5_dump_now) then
+      vSp_dump_in = vSp(1:num_species_cbm5_SOA)
+      h_dump_in = kpp_rcntrl(3)
+    endif
+
     call rosenbrock(num_species_cbm5_SOA, vSp(1:num_species_cbm5_SOA), &
                   & 0.0_precision_cbm5_SOA, real(timestep_sec, precision_cbm5_SOA),&
                   & rules%kpp_atol, rules%kpp_rtol, garbage_local, &
@@ -578,6 +817,22 @@ CONTAINS
 		  & kpp_rcntrl, rules%kpp_icntrl, &
                   & rstatus, istatus, ierr) ! , rc, fix)
       
+
+    if (cb5_dump_now) then
+      !$OMP CRITICAL (cb5_dump)
+      if (.not. cb5_dump_header) then
+        write(cb5_dump_unit) int(z'CB5D',4), int(num_species_cbm5_SOA,4), int(num_fixed_cbm5_SOA,4), &
+                           & int(num_react_cbm5_SOA,4), int(size(photo),4)
+        write(cb5_dump_unit) real(rules%kpp_atol,4), real(rules%kpp_rtol,4), real(kpp_rcntrl(1),4), &
+                           & rules%ASOA_aging, rules%BSOA_aging, rules%IVOC_aging, rules%ifMTprods
+        cb5_dump_header = .true.
+      endif
+      write(cb5_dump_unit) tempr, fPressure, cAir, cH2O, SOA_b, timestep_sec, h_dump_in, zenith_cos, lat, &
+                         & real(photo,4), real(fix,4), real(vSp_dump_in,4), real(rconst,4), &
+                         & real(vSp(1:num_species_cbm5_SOA),4), real(garbage_local,4), real(rstatus(3),4), &
+                         & real(ierr,4), real(istatus(1:8),4)
+      !$OMP END CRITICAL (cb5_dump)
+    endif
 
     ! The negativity limits as of 22.6.2009:
     ! < -1e-7 -> error

@@ -952,6 +952,10 @@ end do
     real, dimension(:), pointer :: tla_point
     real, dimension(:,:), pointer :: tla_column
     integer :: ithread, iLev, iSoot, istat
+    integer :: iPass, nPass, icell_gpu    ! GPU chemistry: pass 1 pack, GPU solve, pass 2 unpack
+    logical :: gpu_cb5
+    character(len=20) :: chGpuCnt
+    real, dimension(:,:,:), allocatable, save :: gpu_pwc
     real :: fixed_albedo, ssa !, tcc_photo, tcc_scav
     logical, save :: if_first = .true.
     character(len=*), parameter :: sub_name = 'transform_maps'
@@ -1062,10 +1066,33 @@ end do
     !
 
     !call msg('Total N before transformation:', get_total_n(mapTransport))
+    if (cbm_type == transformation_cbm5_SOA .and. seconds > 0) call cb5_dump_control()
+
+    gpu_cb5 = .false.
+    if (cbm_type == transformation_cbm5_SOA .and. seconds > 0) then
+      if (fu_cb5_gpu_wanted()) then
+        if (defined(tla_traj) .or. mapTransport%nSrc /= 1 .or. defined(mapReactRates)) then
+          call msg_warning('GPU chemistry needs forward run, 1 source, no reaction-rate output: CPU used', &
+                         & sub_name)
+        else
+          gpu_cb5 = .true.
+          call cb5_gpu_setup(chemRules%rulesCBM5_SOA, mapTransport%n3d * mapTransport%nx * mapTransport%ny)
+          if (error) return
+          if (.not. allocated(gpu_pwc)) allocate(gpu_pwc(mapTransport%n3d, mapTransport%nx, mapTransport%ny))
+        endif
+      endif
+    endif
+    nPass = 1
+    if (gpu_cb5) nPass = 2
+
+    do iPass = 1, nPass
+    chGpuCnt = 'chem_gpu_pass' // trim(fu_str(iPass))
+    if (gpu_cb5) call start_count(chCounterNm = chGpuCnt)
+
     !$OMP PARALLEL if (if_OMP_chemistry) DEFAULT(SHARED) PRIVATE(metdat, metdat_col, reactRates, ix, iy, i3d, itransf, isrc, print_it, &
     !$OMP & cell_volume, cell_area, zenith_cos, lat, lon, dz_past, dz_future, dz, i1d, garb_array, cncTrn, & !tcc_photo, tcc_scav, mass_air, mass_ones, &
     !$OMP & photorates, aodext, aodscat, o3column, cncAer, cncSL, ithread, soot_col, pwc_col, tau_above_bott, ssa, iSoot, &
-    !$OMP &  tla_point, tla_column, numconc)
+    !$OMP &  tla_point, tla_column, numconc, icell_gpu)
 
     iThread = 0
     !$ iThread = OMP_GET_THREAD_NUM()
@@ -1114,7 +1141,8 @@ end do
         zenith_cos = fu_solar_zenith_angle_cos(lon, lat, now)
         if (error) cycle
 
-        if (chemRules%need_photo_lut .or. chemRules%rulesDeposition%scavengingType == scav2020) then
+        if ((chemRules%need_photo_lut .or. chemRules%rulesDeposition%scavengingType == scav2020) &
+            & .and. iPass == 1) then
            tla_column => null()
            if (defined(tla_traj)) then
              tla_column => fu_get_tla_column(tla_traj, photoAny, ix, iy)
@@ -1186,6 +1214,13 @@ end do
           end if
           if (error) cycle
         end if
+        if (gpu_cb5) then   ! the cloud water profile is needed again for the scavenging in pass 2
+          if (iPass == 1) then
+            gpu_pwc(:, ix, iy) = pwc_col(1:mapTransport%n3d)
+          else
+            pwc_col(1:mapTransport%n3d) = gpu_pwc(:, ix, iy)
+          endif
+        endif
 
         if (seconds < 0) then
            tla_column => null()
@@ -1231,7 +1266,12 @@ end do
           cncTrn(1:mapTransport%nSpecies,1:mapTransport%nSrc) = &
                          & mapTransport%arM(1:mapTransport%nSpecies,1:mapTransport%nSrc,i3d,ix,iy) / &
                          & cell_volume
-          cncSL(1:mapShortLived%nSpecies) = 0.0
+          if (iPass == 2) then  ! short-lived species of pass 1 (e.g. DMAT) for the aerosol dynamics
+            if (mapShortLived%nSpecies > 0) cncSL(1:mapShortLived%nSpecies) = &
+                 & mapShortLived%arM(1:mapShortLived%nSpecies,1,i3d,ix,iy) / cell_volume
+          else
+            cncSL(1:mapShortLived%nSpecies) = 0.0
+          endif
 !          mapTransport%arM(1:mapTransport%nSpecies,1:mapTransport%nSrc,i3d,ix,iy) = &
 !                         & mapTransport%arM(1:mapTransport%nSpecies,1:mapTransport%nSrc,i3d,ix,iy) / &
 !                         & cell_volume
@@ -1347,6 +1387,10 @@ endif
             do iTransf = 1, chemRules%nTransformations
               ! skip lagrangian-only transfomr:
               if(.not. fu_if_eulerian_present(chemrules%iWhomToApplyTransform(iTransf)))cycle 
+              if (gpu_cb5) then   ! pass 1: up to and incl. CB5 (packing), pass 2: from CB5 (unpacking)
+                if (iPass == 1 .and. iTransf > itransf_cbm) exit
+                if (iPass == 2 .and. iTransf < itransf_cbm) cycle
+              endif
 #ifdef DUMP_MORE
 call msg('before the chemistry call:' + fu_str(chemrules%iTransformTypes(itransf)))
 do iSpecies = 1, mapTransport%nSpecies
@@ -1408,7 +1452,25 @@ end do
                   if (defined(tla_traj)) then
                     tla_point => fu_get_tla_point(tla_traj, cbm_type, i3d, ix, iy)
                   end if
-                  if (seconds > 0) then
+                  if (gpu_cb5) then
+                    icell_gpu = i3d + mapTransport%n3d * ((ix-1) + mapTransport%nx * (iy-1))
+                    if (iPass == 1) then
+                      call transform_cbm5_SOA(cncTrn(1:mapTransport%nSpecies,isrc), &
+                                              & tla_point, &
+                                              & photorates(:, i3d), &
+                                              & chemRules%rulesCBM5_SOA, &
+                                              & metdat, &
+                                              & seconds, &
+                                              & garb_array(isrc,:), &
+                                              & zenith_cos, lat, &
+                                              & cb4_h_start_array(i3d,ix,iy), &
+                                              & now, &
+                                              & print_it, gpu_icell=icell_gpu, gpu_vol=cell_volume)
+                    else
+                      call cb5_gpu_unpack_cell(cncTrn(1:mapTransport%nSpecies,isrc), garb_array(isrc,:), &
+                                             & cb4_h_start_array(i3d,ix,iy), icell_gpu, print_it)
+                    endif
+                  else if (seconds > 0) then
 
                     call transform_cbm5_SOA(cncTrn(1:mapTransport%nSpecies,isrc), &
                                               & tla_point, &
@@ -1586,7 +1648,7 @@ end do
             
             ! Aerosol dynamics, forward ===============================================================
             
-            if (seconds > 0 .and. chemRules%nAerosolDynamics > 0) then
+            if (seconds > 0 .and. chemRules%nAerosolDynamics > 0 .and. (.not. gpu_cb5 .or. iPass == 2)) then
              
 
 #ifdef DEBUG_MORE
@@ -1755,7 +1817,7 @@ end do
                                 & garb_array(1:mapTransport%nSrc, 1:mapTransport%nSpecies) * cell_volume
         end do     !n3d
         
-        if (seconds > 0) then
+        if (seconds > 0 .and. (.not. gpu_cb5 .or. iPass == 2)) then
            tla_column => null()
            if (defined(tla_traj)) then
              tla_column => fu_get_tla_column(tla_traj, scavAny, ix, iy)
@@ -1776,6 +1838,17 @@ end do
     !$OMP END CRITICAL(transf_maps_work)
 
     !$OMP END PARALLEL
+
+    if (gpu_cb5) call stop_count(chCounterNm = chGpuCnt)
+    if (gpu_cb5 .and. iPass == 1) then   ! all cells packed: integrate them on the GPU
+      if (error) return
+      chGpuCnt = 'chem_gpu_solve'
+      call start_count(chCounterNm = chGpuCnt)
+      call cb5_gpu_run(mapTransport%n3d * mapTransport%nx * mapTransport%ny, seconds, garbage(1,:))
+      call stop_count(chCounterNm = chGpuCnt)
+      if (error) return
+    endif
+    end do  ! iPass
 !call msg("Transform_maps done")
 
 
