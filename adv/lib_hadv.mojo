@@ -24,6 +24,7 @@ from chem.lib_cbm5_soa import (cb5_nvar, cb5_nphoto, cb5_create, cb5_set_params,
                                RBLOCK as CB5_RBLOCK)
 from adv.chemcol import pass1_kernel, pass2_kernel, ocd_kernel, NERRC
 from adv.vdep import vdcol_kernel, vdsp_kernel, NVDI, NVDS, NVC
+from adv.cmet import cmet_kernel
 from adv.vfill import vfill_kernel, U32P, VF_HEIGHT, VF_SETTLE, VF_RH, VF_CMREL, VF_PSPRES
 
 comptime GP = Pointer[Float32, MutAnyOrigin]
@@ -3321,6 +3322,18 @@ struct CCState(Movable):
     var hp: UP
     var off: List[Int]
     var verbose: Bool
+    # meteo columns on the device (cmet.mojo)
+    var mn3: Int
+    var mnd: Int
+    var mn2: Int
+    var mnhc: Int
+    var mnvc: Int
+    var mq: DeviceBuffer[DType.int32]
+    var mwh: DeviceBuffer[DType.float32]
+    var mwv: DeviceBuffer[DType.float32]
+    var mg: DeviceBuffer[DType.float32]
+    var md: DeviceBuffer[DType.float32]
+    var mv2: DeviceBuffer[DType.float32]
 
     def __init__(out self, ctx: DeviceContext, ncol: Int, nz: Int, nsp: Int, nmet: Int, nsl: Int, chcols: Int,
                  nip: Int, ip: IP, nfp: Int, fp: GP, nft: Int, ft: GP) raises:
@@ -3382,6 +3395,17 @@ struct CCState(Movable):
         ctx.enqueue_copy(dst_buf=self.ft, src_buf=hft)
         ctx.synchronize()
         self.verbose = getenv("CCOL_VERBOSE") == "1"
+        self.mn3 = 0
+        self.mnd = 0
+        self.mn2 = 0
+        self.mnhc = 1
+        self.mnvc = 1
+        self.mq = ctx.enqueue_create_buffer[DType.int32](1)
+        self.mwh = ctx.enqueue_create_buffer[DType.float32](1)
+        self.mwv = ctx.enqueue_create_buffer[DType.float32](1)
+        self.mg = ctx.enqueue_create_buffer[DType.float32](1)
+        self.md = ctx.enqueue_create_buffer[DType.float32](1)
+        self.mv2 = ctx.enqueue_create_buffer[DType.float32](1)
 
     def hptr(self, which: Int) -> GP:
         return rebind[GP](self.hp.unsafe_offset(self.off[which]))
@@ -3432,6 +3456,10 @@ def ccol_put(hs: SP, cs: CSP, what: Int32) abi("C") -> Int32:
             x.enqueue_copy(dst_buf=c.colf, src_ptr=c.hptr(1))
             x.enqueue_copy(dst_buf=c.vol, src_ptr=c.hptr(2))
             x.enqueue_copy(dst_buf=c.cv, src_ptr=rebind[IP](c.hptr(3)))
+        elif what == 4:        # meteo columns built on the device (cmet_run)
+            x.enqueue_copy(dst_buf=c.colf, src_ptr=c.hptr(1))
+            x.enqueue_copy(dst_buf=c.vol, src_ptr=c.hptr(2))
+            x.enqueue_copy(dst_buf=c.cv, src_ptr=rebind[IP](c.hptr(3)))
         elif what == 1:
             x.enqueue_copy(dst_buf=c.att, src_ptr=c.hptr(4))
         elif what == 2:
@@ -3441,6 +3469,100 @@ def ccol_put(hs: SP, cs: CSP, what: Int32) abi("C") -> Int32:
         return 0
     except e:
         print("ccol_put:", e)
+        return 1
+
+
+@export
+def cmet_setup(hs: SP, cs: CSP, n3: Int32, nd: Int32, n2: Int32, nhc: Int32, nvc: Int32, q: IP, wh: GP) abi("C") -> Int32:
+    """Meteo columns on the device: n3 interpolated meteo 3D, nd dispersion 3D and n2 host quantities;
+    q [n3 + nd + n2] their positions in the met record, wh [ncol][nhc] horizontal weights."""
+    try:
+        ref s = hs[]
+        ref c = cs[]
+        var x = s.ctx
+        c.mn3 = Int(n3)
+        c.mnd = Int(nd)
+        c.mn2 = Int(n2)
+        c.mnhc = Int(nhc)
+        c.mnvc = Int(nvc)
+        var nq = c.mn3 + c.mnd + c.mn2
+        var nc = c.ncol * c.nz
+        c.mq = x.enqueue_create_buffer[DType.int32](max(nq, 1))
+        c.mwh = x.enqueue_create_buffer[DType.float32](c.ncol * c.mnhc)
+        c.mwv = x.enqueue_create_buffer[DType.float32](nc * c.mnvc)
+        c.mg = x.enqueue_create_buffer[DType.float32](max(c.mn3 * nc * c.mnvc * c.mnhc * 2, 1))
+        c.md = x.enqueue_create_buffer[DType.float32](max(c.mnd * nc * 2, 1))
+        c.mv2 = x.enqueue_create_buffer[DType.float32](max(c.mn2 * c.ncol, 1))
+        if nq > 0:
+            x.enqueue_copy(dst_buf=c.mq.create_sub_buffer[DType.int32](0, nq), src_ptr=q)
+        x.enqueue_copy(dst_buf=c.mwh, src_ptr=wh)
+        x.synchronize()
+        print("GPU meteo columns: MB", Float64(c.mn3 * nc * c.mnvc * c.mnhc * 2 + c.mnd * nc * 2 +
+              nc * c.mnvc + c.mn2 * c.ncol) * 4.0 / 1.0e6)
+        return 0
+    except e:
+        print("cmet_setup:", e)
+        return 1
+
+
+@export
+def cmet_put(hs: SP, cs: CSP, which: Int32, src: GP) abi("C") -> Int32:
+    """Host -> device: 0 g (gathered meteo), 1 d (dispersion), 2 wv (vertical weights), 3 v2 (host values)."""
+    try:
+        ref s = hs[]
+        ref c = cs[]
+        var x = s.ctx
+        var w = Int(which)
+        if w == 0:
+            if c.mn3 > 0:
+                x.enqueue_copy(dst_buf=c.mg, src_ptr=src)
+        elif w == 1:
+            if c.mnd > 0:
+                x.enqueue_copy(dst_buf=c.md, src_ptr=src)
+        elif w == 2:
+            x.enqueue_copy(dst_buf=c.mwv, src_ptr=src)
+        else:
+            if c.mn2 > 0:
+                x.enqueue_copy(dst_buf=c.mv2, src_ptr=src)
+        x.synchronize()
+        return 0
+    except e:
+        print("cmet_put:", e)
+        return 1
+
+
+@export
+def cmet_run(hs: SP, cs: CSP, wpm: Float32, wpd: Float32) abi("C") -> Int32:
+    """The met record [ncol][nz][nmet] of this step on the device."""
+    try:
+        ref s = hs[]
+        ref c = cs[]
+        var x = s.ctx
+        var nt = c.ncol * c.nz
+        x.enqueue_function[cmet_kernel](
+            Int64(c.ncol), Int32(c.nz), Int32(c.nmet), Int32(c.mn3), Int32(c.mnd), Int32(c.mn2), Int32(c.mnhc),
+            Int32(c.mnvc), rebind[IP](c.mq.unsafe_ptr()), rebind[GP](c.mwh.unsafe_ptr()),
+            rebind[GP](c.mwv.unsafe_ptr()), rebind[GP](c.mg.unsafe_ptr()), rebind[GP](c.md.unsafe_ptr()),
+            rebind[GP](c.mv2.unsafe_ptr()), wpm, wpd, rebind[GP](c.met.unsafe_ptr()),
+            grid_dim=(nt + 127) // 128, block_dim=128)
+        x.synchronize()
+        return 0
+    except e:
+        print("cmet_run:", e)
+        return 1
+
+
+@export
+def cmet_get(hs: SP, cs: CSP, dst: GP) abi("C") -> Int32:
+    """Check mode: the device met record to the host."""
+    try:
+        ref s = hs[]
+        ref c = cs[]
+        s.ctx.enqueue_copy(dst_ptr=dst, src_buf=c.met)
+        s.ctx.synchronize()
+        return 0
+    except e:
+        print("cmet_get:", e)
         return 1
 
 
