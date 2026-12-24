@@ -24,6 +24,7 @@ from chem.lib_cbm5_soa import (cb5_nvar, cb5_nphoto, cb5_create, cb5_set_params,
                                RBLOCK as CB5_RBLOCK)
 from adv.chemcol import pass1_kernel, pass2_kernel, ocd_kernel, NERRC
 from adv.vdep import vdcol_kernel, vdsp_kernel, NVDI, NVDS, NVC
+from adv.vfill import vfill_kernel, U32P, VF_HEIGHT, VF_SETTLE, VF_RH, VF_CMREL, VF_PSPRES
 
 comptime GP = Pointer[Float32, MutAnyOrigin]
 comptime DP = Pointer[Float64, MutAnyOrigin]
@@ -2371,6 +2372,27 @@ struct VState(Movable):
     var vdc: DeviceBuffer[DType.float32]     # [ncol][NVC]
     var vdsp: DeviceBuffer[DType.float32]    # [ndep][NVDS]
     var pmc: DeviceBuffer[DType.float32]     # [ncol][nzm+2] meteo pressures
+    # column records built on the GPU (vfill.mojo)
+    var fhidx: DeviceBuffer[DType.int32]
+    var fhw: DeviceBuffer[DType.float32]
+    var fimet: DeviceBuffer[DType.int32]
+    var fvidx: DeviceBuffer[DType.int32]
+    var fvw: DeviceBuffer[DType.float32]
+    var fcell: DeviceBuffer[DType.float32]
+    var fcon: DeviceBuffer[DType.float32]
+    var fmet: DeviceBuffer[DType.float32]
+    var fdsp: DeviceBuffer[DType.float32]
+    var fcm1: DeviceBuffer[DType.float32]
+    var fcmax: DeviceBuffer[DType.uint32]
+    var fbad: DeviceBuffer[DType.int32]
+    var frcp: DeviceBuffer[DType.uint32]     # [2^23] rcpps of [1, 2) on the host CPU
+    var fnxym: Int
+    var fnhc: Int
+    var fnvc: Int
+    var ftl0: Int
+    var fntl: Int
+    var fflags: Int
+    var foff: List[Int]            # met offsets: ps, z, rd, T, RH, ps_present
     var err: DeviceBuffer[DType.int32]
     var dbg: DeviceBuffer[DType.float64]
     var dbgcol: Int
@@ -2418,6 +2440,26 @@ struct VState(Movable):
         self.vdc = c.enqueue_create_buffer[DType.float32](1)
         self.vdsp = c.enqueue_create_buffer[DType.float32](1)
         self.pmc = c.enqueue_create_buffer[DType.float32](self.ncol * (nzm + 2))
+        self.fhidx = c.enqueue_create_buffer[DType.int32](1)
+        self.fhw = c.enqueue_create_buffer[DType.float32](1)
+        self.fimet = c.enqueue_create_buffer[DType.int32](1)
+        self.fvidx = c.enqueue_create_buffer[DType.int32](1)
+        self.fvw = c.enqueue_create_buffer[DType.float32](1)
+        self.fcell = c.enqueue_create_buffer[DType.float32](1)
+        self.fcon = c.enqueue_create_buffer[DType.float32](1)
+        self.fmet = c.enqueue_create_buffer[DType.float32](1)
+        self.fdsp = c.enqueue_create_buffer[DType.float32](1)
+        self.fcm1 = c.enqueue_create_buffer[DType.float32](1)
+        self.fcmax = c.enqueue_create_buffer[DType.uint32](s.nz)
+        self.fbad = c.enqueue_create_buffer[DType.int32](2)
+        self.frcp = c.enqueue_create_buffer[DType.uint32](1)
+        self.fnxym = 0
+        self.fnhc = 0
+        self.fnvc = 0
+        self.ftl0 = 1
+        self.fntl = 0
+        self.fflags = 0
+        self.foff = [0, 0, 0, 0, 0, 0]
         self.res = c.enqueue_create_buffer[DType.float64](NVP * nss)
         self.err = c.enqueue_create_buffer[DType.int32](NVERR)
         self.dbg = c.enqueue_create_buffer[DType.float64](256)
@@ -2529,8 +2571,9 @@ def vadv_phase1(hs: SP, vs: VSP, colf: GP, cold: DP, abm: GP, spi: IP, spf: GP, 
         v.defrh = defrh
         v.topdir = topdir
         v.ione = ione
-        c.enqueue_copy(dst_buf=v.colf, src_ptr=colf)
-        c.enqueue_copy(dst_buf=v.cold, src_ptr=cold)
+        if Int(colf) != 0:      # null: built on the device by vfill_run
+            c.enqueue_copy(dst_buf=v.colf, src_ptr=colf)
+            c.enqueue_copy(dst_buf=v.cold, src_ptr=cold)
         c.enqueue_copy(dst_buf=v.abm, src_ptr=abm)
         c.enqueue_copy(dst_buf=v.spi, src_ptr=spi)
         c.enqueue_copy(dst_buf=v.spf, src_ptr=spf)
@@ -2709,6 +2752,200 @@ def vadv_vd_run(hs: SP, vs: VSP, vin: GP, julian_day: Int32, tf: Int32, tsign: F
         return 0
     except e:
         print("vadv_vd_run:", e)
+        return -1
+
+
+def rcp_table(c: DeviceContext, buf: DeviceBuffer[DType.uint32]) raises -> Int:
+    """Fill buf with the host rcpps of every float in [1, 2); return the samples where rcpps(x 2^k) is not
+    rcpps(x) 2^-k (the device scales the table by the exponent)."""
+    from std.sys import llvm_intrinsic
+    from std.memory import bitcast
+    comptime V4 = SIMD[DType.float32, 4]
+    var n = 1 << 23
+    var h = c.enqueue_create_host_buffer[DType.uint32](n)
+    c.synchronize()
+    var hp = h.unsafe_ptr()
+    for i in range(0, n, 4):
+        var u = SIMD[DType.uint32, 4](UInt32(i), UInt32(i + 1), UInt32(i + 2), UInt32(i + 3)) | UInt32(127 << 23)
+        var r = llvm_intrinsic["llvm.x86.sse.rcp.ps", V4](bitcast[DType.float32](u))
+        var rb = bitcast[DType.uint32](r)
+        for j in range(4):
+            hp[i + j] = rebind[UInt32](rb[j])
+    var nmis = 0
+    for i in range(0, n, 4099):
+        for k in range(-60, 61, 7):
+            var x = bitcast[DType.float32](UInt32(i) | UInt32((127 + k) << 23))
+            var r = llvm_intrinsic["llvm.x86.sse.rcp.ps", V4](V4(x))[0]
+            var t = bitcast[DType.float32](UInt32(Int32(hp[i]) - Int32(k << 23)))
+            if r != t:
+                nmis += 1
+    c.enqueue_copy(dst_buf=buf, src_buf=h)
+    c.synchronize()
+    return nmis
+
+
+@export
+def vfill_setup(hs: SP, vs: VSP, nxym: Int64, nhc: Int32, nvc: Int32, tl0: Int32, ntl: Int32, flags: Int32,
+                hidx: IP, hw: GP, imet: IP, cell: GP, con: GP) abi("C") -> Int32:
+    """Allocate the GPU column fill and upload the static tables (horizontal interpolation [ncol][nhc],
+    meteo cell [ncol], cell sizes [2][ncol], constants [3][nz+1]). flags: VF_HEIGHT, VF_SETTLE, VF_RH."""
+    try:
+        ref s = hs[]
+        ref v = vs[]
+        var c = s.ctx
+        var n = s.nz
+        var ncol = v.ncol
+        v.fnxym = Int(nxym)
+        v.fnhc = Int(nhc)
+        v.fnvc = max(Int(nvc), 1)
+        v.ftl0 = Int(tl0)
+        v.fntl = Int(ntl) if (Int(flags) & VF_SETTLE) != 0 else 0
+        v.fflags = Int(flags)
+        var nz2 = 2 * Int(nxym) * v.nzm
+        v.foff[0] = 0
+        v.foff[1] = 2 * Int(nxym)
+        v.foff[2] = v.foff[1] + (nz2 if (Int(flags) & VF_HEIGHT) != 0 else 0)
+        v.foff[3] = v.foff[2] + nz2
+        v.foff[4] = v.foff[3] + 2 * Int(nxym) * v.fntl
+        v.foff[5] = v.foff[4] + (2 * Int(nxym) * v.fntl if (Int(flags) & VF_RH) != 0 else 0)
+        var nmet = v.foff[5] + Int(nxym)
+        v.fhidx = c.enqueue_create_buffer[DType.int32](ncol * Int(nhc))
+        v.fhw = c.enqueue_create_buffer[DType.float32](ncol * Int(nhc))
+        v.fimet = c.enqueue_create_buffer[DType.int32](ncol)
+        v.fvidx = c.enqueue_create_buffer[DType.int32](max(n * ncol * v.fnvc if v.fntl > 0 else 1, 1))
+        v.fvw = c.enqueue_create_buffer[DType.float32](max(n * ncol * v.fnvc if v.fntl > 0 else 1, 1))
+        v.fcell = c.enqueue_create_buffer[DType.float32](2 * ncol)
+        v.fcon = c.enqueue_create_buffer[DType.float32](3 * (n + 1))
+        v.fmet = c.enqueue_create_buffer[DType.float32](nmet)
+        v.fdsp = c.enqueue_create_buffer[DType.float32](7 * n * ncol)
+        v.fcm1 = c.enqueue_create_buffer[DType.float32](ncol)
+        c.enqueue_copy(dst_buf=v.fhidx, src_ptr=hidx)
+        c.enqueue_copy(dst_buf=v.fhw, src_ptr=hw)
+        c.enqueue_copy(dst_buf=v.fimet, src_ptr=imet)
+        c.enqueue_copy(dst_buf=v.fcell, src_ptr=cell)
+        c.enqueue_copy(dst_buf=v.fcon, src_ptr=con)
+        v.frcp = c.enqueue_create_buffer[DType.uint32](1 << 23)
+        var nmis = rcp_table(c, v.frcp)
+        if nmis != 0:
+            print("vfill_setup: rcpps does not scale with the exponent on this CPU (", nmis,
+                  "cases): the exact mode will differ from the CPU in GDP")
+        c.synchronize()
+        if s.verbose:
+            print("vfill_setup: meteo cells", nxym, "coefs", nhc, nvc, "T levels", tl0, ntl, "flags", flags,
+                  "MB", Float64(nmet + 7 * n * ncol + ncol * (2 * Int(nhc) + 4)) * 4.0 / 1.0e6)
+        return 0
+    except e:
+        print("vfill_setup:", e)
+        return -1
+
+
+@export
+def vfill_put_vert(hs: SP, vs: VSP, vidx: IP, vw: GP) abi("C") -> Int32:
+    """Vertical interpolation of T, RH: [nz][ncol][nvc] meteo level (1-based) and weight."""
+    try:
+        ref s = hs[]
+        ref v = vs[]
+        if v.fntl > 0:
+            s.ctx.enqueue_copy(dst_buf=v.fvidx, src_ptr=vidx)
+            s.ctx.enqueue_copy(dst_buf=v.fvw, src_ptr=vw)
+            s.ctx.synchronize()
+        return 0
+    except e:
+        print("vfill_put_vert:", e)
+        return -1
+
+
+@export
+def vfill_put(hs: SP, vs: VSP, fld: Int32, slot: Int32, lev: Int32, src: GP) abi("C") -> Int32:
+    """One horizontal field: fld 0 ps, 1 z, 2 r_down, 3 T, 4 RH (meteo grid; lev 1-based meteo level),
+    5 ps present, 6 w, 7 air mass, 8 zsize, 9 w adjustment (dispersion grid; lev 1-based); slot 0 past, 1 future."""
+    try:
+        ref s = hs[]
+        ref v = vs[]
+        var f = Int(fld)
+        var sl = Int(slot)
+        var l = Int(lev)
+        var off: Int
+        var sz: Int
+        if f <= 5:
+            sz = v.fnxym
+            if f == 0:
+                off = sl * sz
+            elif f == 5:
+                off = v.foff[5]
+            else:
+                var k = l - (v.ftl0 if f >= 3 else 1)
+                var nk = v.fntl if f >= 3 else v.nzm
+                if k < 0 or k >= nk:
+                    return 0
+                off = v.foff[f] + (k * 2 + sl) * sz
+        else:
+            sz = v.ncol
+            var pl = s.nz * v.ncol
+            var fi = (f - 6) * 2 + sl if f < 9 else 6
+            off = fi * pl + (l - 1) * v.ncol
+        var dst = v.fmet.create_sub_buffer[DType.float32](off, sz) if f <= 5 else \
+                  v.fdsp.create_sub_buffer[DType.float32](off, sz)
+        s.ctx.enqueue_copy(dst_buf=dst, src_ptr=src)
+        return 0
+    except e:
+        print("vfill_put:", e)
+        return -1
+
+
+@export
+def vfill_run(hs: SP, vs: VSP, abm: GP, wp: Float32, sec: Float32, cmrel: Int32, pspres: Int32, rhmiss: Float32,
+              cm1: GP, cmax: GP, bad: IP) abi("C") -> Int32:
+    """Build colf, cold on the device; download cm1 [ncol] (if not null), cmax [nz] and bad [2]."""
+    try:
+        ref s = hs[]
+        ref v = vs[]
+        var c = s.ctx
+        var t0 = perf_counter_ns()
+        var flags = v.fflags
+        if cmrel != 0:
+            flags |= VF_CMREL
+        if pspres != 0:
+            flags |= VF_PSPRES
+        c.enqueue_copy(dst_buf=v.abm, src_ptr=abm)
+        v.fcmax.enqueue_fill(0)
+        v.fbad.enqueue_fill(0)
+        c.enqueue_function[vfill_kernel](
+            Int64(v.ncol), Int32(s.nz), Int32(v.nzm), Int32(v.ncf), Int32(v.fnhc), Int32(v.fnvc),
+            Int32(v.ftl0), Int32(v.fntl), Int64(v.fnxym), Int64(v.foff[1]), Int64(v.foff[2]), Int64(v.foff[3]),
+            Int64(v.foff[4]), Int64(v.foff[5]), Int32(flags),
+            rebind[IP](v.fhidx.unsafe_ptr()), rebind[GP](v.fhw.unsafe_ptr()), rebind[IP](v.fimet.unsafe_ptr()),
+            rebind[IP](v.fvidx.unsafe_ptr()), rebind[GP](v.fvw.unsafe_ptr()), rebind[GP](v.fcell.unsafe_ptr()),
+            rebind[GP](v.fcon.unsafe_ptr()), rebind[GP](v.abm.unsafe_ptr()), rebind[GP](v.fmet.unsafe_ptr()),
+            rebind[GP](v.fdsp.unsafe_ptr()), wp, sec, abs(sec), rhmiss,
+            rebind[GP](v.colf.unsafe_ptr()), rebind[DP](v.cold.unsafe_ptr()), rebind[GP](v.fcm1.unsafe_ptr()),
+            rebind[U32P](v.fcmax.unsafe_ptr()), rebind[IP](v.fbad.unsafe_ptr()), rebind[U32P](v.frcp.unsafe_ptr()),
+            grid_dim=(v.ncol + 127) // 128, block_dim=128)
+        if Int(cm1) != 0:
+            c.enqueue_copy(dst_ptr=cm1, src_buf=v.fcm1)
+        c.enqueue_copy(dst_ptr=rebind[Pointer[UInt32, MutAnyOrigin]](cmax), src_buf=v.fcmax)
+        c.enqueue_copy(dst_ptr=bad, src_buf=v.fbad)
+        c.synchronize()
+        if s.verbose:
+            print("  vfill ms", Float64(perf_counter_ns() - t0) / 1.0e6)
+        return 0
+    except e:
+        print("vfill_run:", e)
+        return -1
+
+
+@export
+def vfill_get(hs: SP, vs: VSP, colf: GP, cold: DP) abi("C") -> Int32:
+    """Check mode: download the device column records."""
+    try:
+        ref s = hs[]
+        ref v = vs[]
+        s.ctx.enqueue_copy(dst_ptr=colf, src_buf=v.colf)
+        s.ctx.enqueue_copy(dst_ptr=cold, src_buf=v.cold)
+        s.ctx.synchronize()
+        return 0
+    except e:
+        print("vfill_get:", e)
         return -1
 
 
