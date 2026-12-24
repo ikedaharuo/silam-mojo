@@ -254,7 +254,7 @@ def scatter_kernel(n: Int32, steps: IP, offs: IP, perm: IP):
         perm[unsafe_offset=Int(pos)] = Int32(cell)
 
 
-def gsum_kernel(n: Int32, stride: Int32, garb: GP, gsum: DP):
+def gsum_kernel(n: Int32, stride: Int32, garb: GP, gsum: DP, acc0: Int32):
     """gsum[i] = sum over cells of garb[i][cell]; one block per species, fixed order (deterministic)."""
     var sh = stack_allocation[RBLOCK, Float64, address_space=AddressSpace.SHARED]()
     var i = Int(block_idx.x)
@@ -273,13 +273,17 @@ def gsum_kernel(n: Int32, stride: Int32, garb: GP, gsum: DP):
         barrier()
         w //= 2
     if t == 0:
-        gsum[unsafe_offset=i] = sh[0]
+        if acc0 != 0:
+            gsum[unsafe_offset=i] = gsum[unsafe_offset=i] + sh[0]   # next chunk: chunks in order
+        else:
+            gsum[unsafe_offset=i] = sh[0]
 
 
 # ------------------------------------------------------------------------------------ host side
 struct State(Movable):
     var ctx: DeviceContext
     var nmax: Int
+    var ch: Int          # cells per GPU chunk (device buffers are [k][ch]; steps is per cell, nmax)
     var conc: DeviceBuffer[DType.float32]
     var fix: DeviceBuffer[DType.float32]
     var met: DeviceBuffer[DType.float32]
@@ -296,7 +300,9 @@ struct State(Movable):
     var boffs: DeviceBuffer[DType.int32]
     # One pinned host allocation (each cudaHostAlloc costs ~0.7 s under WSL), carved into
     # [conc NVAR | fix NFIX | met NMET | photo NPHOTO | hst | vol | stat] x nmax, then gsum (float64 NVAR)
-    var h_all: HostBuffer[DType.float32]
+    var h_all: HostBuffer[DType.float32]   # pinned (or 1 element when the pinned allocation failed)
+    var hptr: Pointer[Float32, MutUntrackedOrigin]   # the host arrays: h_all or pageable memory
+    var pageable: Bool
     var hmin: Float32
     var verbose: Bool
     var block: Int
@@ -307,25 +313,50 @@ struct State(Movable):
     var ifmt: Float32
 
     def __init__(out self, nmax: Int) raises:
-        self.ctx = DeviceContext()
+        self = Self(nmax, DeviceContext())
+
+    def __init__(out self, nmax: Int, ctx: DeviceContext) raises:
+        self.ctx = ctx
         self.nmax = nmax
-        self.conc = self.ctx.enqueue_create_buffer[DType.float32](NVAR * nmax)
-        self.fix = self.ctx.enqueue_create_buffer[DType.float32](NFIX * nmax)
-        self.met = self.ctx.enqueue_create_buffer[DType.float32](NMET * nmax)
-        self.photo = self.ctx.enqueue_create_buffer[DType.float32](NPHOTO * nmax)
-        self.hst = self.ctx.enqueue_create_buffer[DType.float32](nmax)
-        self.garb = self.ctx.enqueue_create_buffer[DType.float32](NVAR * nmax)
-        self.stat = self.ctx.enqueue_create_buffer[DType.int32](2 * nmax)
+        var chs = getenv("CB5_CHUNK")
+        var ch = Int(chs) if chs != "" else 524288     # ~350 MB of device buffers per chunk
+        if ch <= 0:
+            ch = nmax
+        ch = min(ch, nmax)
+        self.ch = ch
+        self.conc = self.ctx.enqueue_create_buffer[DType.float32](NVAR * ch)
+        self.fix = self.ctx.enqueue_create_buffer[DType.float32](NFIX * ch)
+        self.met = self.ctx.enqueue_create_buffer[DType.float32](NMET * ch)
+        self.photo = self.ctx.enqueue_create_buffer[DType.float32](NPHOTO * ch)
+        self.hst = self.ctx.enqueue_create_buffer[DType.float32](ch)
+        self.garb = self.ctx.enqueue_create_buffer[DType.float32](NVAR * ch)
+        self.stat = self.ctx.enqueue_create_buffer[DType.int32](2 * ch)
         self.tol = self.ctx.enqueue_create_buffer[DType.float32](2 * NVAR)
-        self.vol = self.ctx.enqueue_create_buffer[DType.float32](nmax)
+        self.vol = self.ctx.enqueue_create_buffer[DType.float32](ch)
         self.gsum = self.ctx.enqueue_create_buffer[DType.float64](NVAR)
-        self.perm = self.ctx.enqueue_create_buffer[DType.int32](nmax)
+        self.perm = self.ctx.enqueue_create_buffer[DType.int32](ch)
         self.steps = self.ctx.enqueue_create_buffer[DType.int32](nmax)
         self.bcount = self.ctx.enqueue_create_buffer[DType.int32](NBUCKET)
         self.boffs = self.ctx.enqueue_create_buffer[DType.int32](NBUCKET)
         self.steps.enqueue_fill(0)
         self.bcount.enqueue_fill(0)
-        self.h_all = self.ctx.enqueue_create_host_buffer[DType.float32](HOST_PER_CELL * nmax + 2 * NVAR + 1)
+        var nh = HOST_PER_CELL * nmax + 2 * NVAR + 1
+        # WSL limits the pinned memory of a process (the advection holds some too): pageable if refused
+        self.pageable = getenv("CB5_PAGEABLE") == "1"
+        if not self.pageable:
+            try:
+                self.h_all = self.ctx.enqueue_create_host_buffer[DType.float32](nh)
+                self.ctx.synchronize()
+            except:
+                self.pageable = True
+                self.h_all = self.ctx.enqueue_create_host_buffer[DType.float32](1)
+        else:
+            self.h_all = self.ctx.enqueue_create_host_buffer[DType.float32](1)
+        if self.pageable:
+            self.hptr = rebind[Pointer[Float32, MutUntrackedOrigin]](alloc[Float32](nh))
+            print("cb5: pinned host memory refused, pageable host arrays (", nh * 4 // 1048576, "MB )")
+        else:
+            self.hptr = rebind[Pointer[Float32, MutUntrackedOrigin]](self.h_all.unsafe_ptr())
         self.ctx.synchronize()
         self.verbose = getenv("CB5_VERBOSE") == "1"
         var b = getenv("CB5_BLOCK")
@@ -353,14 +384,14 @@ def cb5_nphoto() abi("C") -> Int32:
 
 
 @export
-def cb5_create(nmax: Int64) abi("C") -> SP:
+def cb5_create(nmax: Int64) abi("C") -> Int64:  # address; 0 = failure
     try:
         var p = rebind[SP](alloc[State](1))
         p.unsafe_write(State(Int(nmax)))
-        return p
+        return Int64(Int(p))
     except e:
         print("cb5_create:", e)
-        return rebind[SP](alloc[State](0))
+        return 0
 
 
 @export
@@ -399,8 +430,8 @@ def cb5_run_dbg(hs: SP, n: Int64, dt: Float32, conc: GP, fix: GP, met: GP, photo
     try:
         ref s = hs[]
         var nn = Int(n)
-        if nn > s.nmax:
-            print("cb5_run: n > nmax", nn, s.nmax)
+        if nn > s.ch:
+            print("cb5_run: n > chunk (set CB5_CHUNK=0 for tests)", nn, s.ch)
             return 2
         if nn == 0:
             return 0
@@ -480,7 +511,7 @@ def cb5_host_ptr(hs: SP, which: Int32) abi("C") -> GP:
     0 conc[NVAR] (in/out, molec/cm3), 1 fix[NFIX], 2 met[NMET] (temp, cair, press, ch2o, soa_b),
     3 photo[NPHOTO], 4 hstart[1] (in/out), 5 cell volume[1], 6 status[1] (int32 ierr), 7 garbage sum[NVAR] (float64)."""
     ref s = hs[]
-    return rebind[GP](s.h_all.unsafe_ptr()).unsafe_offset(host_off(Int(which), s.nmax))
+    return rebind[GP](s.hptr).unsafe_offset(host_off(Int(which), s.nmax))
 
 
 @export
@@ -497,48 +528,73 @@ def cb5_run_pinned(hs: SP, n: Int64, dt: Float32) abi("C") -> Int32:
             return 0
         var c = s.ctx
         var m = s.nmax
-        var hp = rebind[GP](s.h_all.unsafe_ptr())
-        var t0 = perf_counter_ns()
-        c.enqueue_copy(dst_buf=s.conc, src_ptr=hp.unsafe_offset(host_off(0, m)))
-        c.enqueue_copy(dst_buf=s.fix, src_ptr=hp.unsafe_offset(host_off(1, m)))
-        c.enqueue_copy(dst_buf=s.met, src_ptr=hp.unsafe_offset(host_off(2, m)))
-        c.enqueue_copy(dst_buf=s.photo, src_ptr=hp.unsafe_offset(host_off(3, m)))
-        c.enqueue_copy(dst_buf=s.hst, src_ptr=hp.unsafe_offset(host_off(4, m)))
-        c.enqueue_copy(dst_buf=s.vol, src_ptr=hp.unsafe_offset(host_off(5, m)))
-        if s.verbose:
-            c.synchronize()
-        var t1 = perf_counter_ns()
-        var pi = rebind[IP](s.perm.unsafe_ptr())
-        var si = rebind[IP](s.steps.unsafe_ptr())
-        var nb = (nn + 255) // 256
-        c.enqueue_function[hist_kernel](Int32(nn), si, rebind[IP](s.bcount.unsafe_ptr()), grid_dim=nb, block_dim=256)
-        c.enqueue_function[scan_kernel](rebind[IP](s.bcount.unsafe_ptr()), rebind[IP](s.boffs.unsafe_ptr()),
-                                        grid_dim=1, block_dim=32)
-        c.enqueue_function[scatter_kernel](Int32(nn), si, rebind[IP](s.boffs.unsafe_ptr()), pi,
-                                           grid_dim=nb, block_dim=256)
-        c.enqueue_function[cb5_kernel](
-            Int32(nn), Int32(m), rebind[GP](s.conc.unsafe_ptr()), rebind[GP](s.fix.unsafe_ptr()),
-            rebind[GP](s.met.unsafe_ptr()), rebind[GP](s.photo.unsafe_ptr()), rebind[GP](s.hst.unsafe_ptr()),
-            rebind[GP](s.garb.unsafe_ptr()), rebind[IP](s.stat.unsafe_ptr()), rebind[GP](s.tol.unsafe_ptr()),
-            s.hmin, dt, s.asoa, s.bsoa, s.ivoc, s.ifmt, rebind[GP](s.garb.unsafe_ptr()), Int32(0),
-            rebind[GP](s.vol.unsafe_ptr()), rebind[DP](s.gsum.unsafe_ptr()), Int32(1), pi, si, Int32(1),
-            grid_dim=(nn + s.block - 1) // s.block, block_dim=s.block, shared_mem_bytes=s.smem,
-            func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(UInt32(s.smem)))
-        c.enqueue_function[gsum_kernel](Int32(nn), Int32(m), rebind[GP](s.garb.unsafe_ptr()),
-                                        rebind[DP](s.gsum.unsafe_ptr()), grid_dim=NVAR, block_dim=RBLOCK)
-        if s.verbose:
-            c.synchronize()
-        var t2 = perf_counter_ns()
-        c.enqueue_copy(dst_ptr=hp.unsafe_offset(host_off(0, m)), src_buf=s.conc)
-        c.enqueue_copy(dst_ptr=hp.unsafe_offset(host_off(4, m)), src_buf=s.hst)
-        c.enqueue_copy(dst_ptr=rebind[IP](hp.unsafe_offset(host_off(6, m))),
-                       src_buf=s.stat.create_sub_buffer[DType.int32](0, m))
+        var ch = s.ch
+        var hp = rebind[GP](s.hptr)
+        var th2d: Int = 0
+        var tker: Int = 0
+        var td2h: Int = 0
+        var off = 0
+        while off < nn:
+            var ln = min(ch, nn - off)
+            var t0 = perf_counter_ns()
+            # host [k][m] rows -> device [k][ch] rows, cells off..off+ln-1
+            for j in range(NVAR):
+                c.enqueue_copy(dst_buf=s.conc.create_sub_buffer[DType.float32](j * ch, ln),
+                               src_ptr=hp.unsafe_offset(host_off(0, m) + j * m + off))
+            for j in range(NFIX):
+                c.enqueue_copy(dst_buf=s.fix.create_sub_buffer[DType.float32](j * ch, ln),
+                               src_ptr=hp.unsafe_offset(host_off(1, m) + j * m + off))
+            for j in range(NMET):
+                c.enqueue_copy(dst_buf=s.met.create_sub_buffer[DType.float32](j * ch, ln),
+                               src_ptr=hp.unsafe_offset(host_off(2, m) + j * m + off))
+            for j in range(NPHOTO):
+                c.enqueue_copy(dst_buf=s.photo.create_sub_buffer[DType.float32](j * ch, ln),
+                               src_ptr=hp.unsafe_offset(host_off(3, m) + j * m + off))
+            c.enqueue_copy(dst_buf=s.hst.create_sub_buffer[DType.float32](0, ln), src_ptr=hp.unsafe_offset(host_off(4, m) + off))
+            c.enqueue_copy(dst_buf=s.vol.create_sub_buffer[DType.float32](0, ln), src_ptr=hp.unsafe_offset(host_off(5, m) + off))
+            if s.verbose:
+                c.synchronize()
+            var t1 = perf_counter_ns()
+            var pi = rebind[IP](s.perm.unsafe_ptr())
+            var si = rebind[IP](s.steps.unsafe_ptr()).unsafe_offset(off)   # previous step counts of these cells
+            var nb = (ln + 255) // 256
+            c.enqueue_function[hist_kernel](Int32(ln), si, rebind[IP](s.bcount.unsafe_ptr()), grid_dim=nb, block_dim=256)
+            c.enqueue_function[scan_kernel](rebind[IP](s.bcount.unsafe_ptr()), rebind[IP](s.boffs.unsafe_ptr()),
+                                            grid_dim=1, block_dim=32)
+            c.enqueue_function[scatter_kernel](Int32(ln), si, rebind[IP](s.boffs.unsafe_ptr()), pi,
+                                               grid_dim=nb, block_dim=256)
+            c.enqueue_function[cb5_kernel](
+                Int32(ln), Int32(ch), rebind[GP](s.conc.unsafe_ptr()), rebind[GP](s.fix.unsafe_ptr()),
+                rebind[GP](s.met.unsafe_ptr()), rebind[GP](s.photo.unsafe_ptr()), rebind[GP](s.hst.unsafe_ptr()),
+                rebind[GP](s.garb.unsafe_ptr()), rebind[IP](s.stat.unsafe_ptr()), rebind[GP](s.tol.unsafe_ptr()),
+                s.hmin, dt, s.asoa, s.bsoa, s.ivoc, s.ifmt, rebind[GP](s.garb.unsafe_ptr()), Int32(0),
+                rebind[GP](s.vol.unsafe_ptr()), rebind[DP](s.gsum.unsafe_ptr()), Int32(1), pi, si, Int32(1),
+                grid_dim=(ln + s.block - 1) // s.block, block_dim=s.block, shared_mem_bytes=s.smem,
+                func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(UInt32(s.smem)))
+            c.enqueue_function[gsum_kernel](Int32(ln), Int32(ch), rebind[GP](s.garb.unsafe_ptr()),
+                                            rebind[DP](s.gsum.unsafe_ptr()), Int32(1 if off > 0 else 0),
+                                            grid_dim=NVAR, block_dim=RBLOCK)
+            if s.verbose:
+                c.synchronize()
+            var t2 = perf_counter_ns()
+            for j in range(NVAR):
+                c.enqueue_copy(dst_ptr=hp.unsafe_offset(host_off(0, m) + j * m + off),
+                               src_buf=s.conc.create_sub_buffer[DType.float32](j * ch, ln))
+            c.enqueue_copy(dst_ptr=hp.unsafe_offset(host_off(4, m) + off), src_buf=s.hst.create_sub_buffer[DType.float32](0, ln))
+            c.enqueue_copy(dst_ptr=rebind[IP](hp.unsafe_offset(host_off(6, m) + off)),
+                           src_buf=s.stat.create_sub_buffer[DType.int32](0, ln))
+            if s.verbose:
+                c.synchronize()
+            var t3 = perf_counter_ns()
+            th2d += t1 - t0
+            tker += t2 - t1
+            td2h += t3 - t2
+            off += ln
         c.enqueue_copy(dst_ptr=rebind[DP](hp.unsafe_offset(host_off(7, m))), src_buf=s.gsum)
         c.synchronize()
-        var t3 = perf_counter_ns()
         if s.verbose:
-            print("cb5_run_pinned cells", nn, "H2D ms", Float64(t1 - t0) / 1e6, "kernel ms", Float64(t2 - t1) / 1e6,
-                  "D2H ms", Float64(t3 - t2) / 1e6)
+            print("cb5_run_pinned cells", nn, "chunk", ch, "H2D ms", Float64(th2d) / 1e6, "kernel ms", Float64(tker) / 1e6,
+                  "D2H ms", Float64(td2h) / 1e6)
         return 0
     except e:
         print("cb5_run_pinned:", e)
@@ -557,3 +613,14 @@ def cb5_kernel_info(hs: SP) abi("C") -> Int32:
     except e:
         print(e)
         return 1
+
+
+def cb5_create_with(nmax: Int64, ctx: DeviceContext) -> Int64:
+    """cb5_create on an existing device context (the transport's): shared device memory and stream."""
+    try:
+        var p = rebind[SP](alloc[State](1))
+        p.unsafe_write(State(Int(nmax), ctx))
+        return Int64(Int(p))
+    except e:
+        print("cb5_create_with:", e)
+        return 0
