@@ -36,7 +36,7 @@ module chemistry_manager
   use aer_dyn_VBS
   use ini_boundary_conditions
   
-  use, intrinsic :: iso_c_binding, only : c_ptr, c_null_ptr, c_float, c_double, c_int32_t, c_int64_t, &
+  use, intrinsic :: iso_c_binding, only : c_ptr, c_null_ptr, c_float, c_double, c_int32_t, c_int64_t, c_intptr_t, &
                                          & c_loc, c_f_pointer, c_associated
   !$use omp_lib
 
@@ -131,6 +131,12 @@ module chemistry_manager
   ! check mode: the GPU results of pass 1 and the host state before pass 2
   real, private, dimension(:,:), allocatable, save :: ccg_conc, ccg_fix, ccg_met, ccg_photo, ccg_att, ccg_wd0
   real, private, dimension(:), allocatable, save :: ccg_hst, ccg_vol, ccg_map, ccg_sl, ccg_garb0
+  ! Meteo columns of the column chemistry built on the GPU (SILAM_GPU_CMET=0 CPU, check):
+  ! -1 undecided, 0 CPU, 1 GPU, 2 both and compare. Quantities: n3 meteo 3D, nd dispersion 3D, n2 host.
+  integer, private, save :: cmet_mode = -1, cmet_n3 = 0, cmet_nd = 0, cmet_n2 = 0, cmet_nhc = 1, cmet_nvc = 1
+  integer, private, dimension(:), allocatable, save :: cmet_iq
+  real(kind=8), dimension(12), private, save :: cmet_key = -1.
+  real(c_float), private, dimension(:), allocatable, target, save :: cmet_g, cmet_d, cmet_wv, cmet_v2
 
   interface
     function c_ccol_create(hs, cbh, ncol, nz, nsp, nmet, nsl, nip, ip, nfp, fp, nft, ft) &
@@ -147,6 +153,29 @@ module chemistry_manager
       integer(c_int32_t), value :: which
       type(c_ptr) :: p
     end function c_ccol_host_ptr
+    function c_cmet_setup(hs, cs, n3, nd, n2, nhc, nvc, q, wh) bind(C, name='cmet_setup') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: hs, cs, q, wh
+      integer(c_int32_t), value :: n3, nd, n2, nhc, nvc
+      integer(c_int32_t) :: r
+    end function c_cmet_setup
+    function c_cmet_put(hs, cs, which, src) bind(C, name='cmet_put') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: hs, cs, src
+      integer(c_int32_t), value :: which
+      integer(c_int32_t) :: r
+    end function c_cmet_put
+    function c_cmet_run(hs, cs, wpm, wpd) bind(C, name='cmet_run') result(r)
+      import :: c_ptr, c_int32_t, c_float
+      type(c_ptr), value :: hs, cs
+      real(c_float), value :: wpm, wpd
+      integer(c_int32_t) :: r
+    end function c_cmet_run
+    function c_cmet_get(hs, cs, dst) bind(C, name='cmet_get') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: hs, cs, dst
+      integer(c_int32_t) :: r
+    end function c_cmet_get
     function c_ccol_put(hs, cs, what) bind(C, name='ccol_put') result(r)
       import :: c_ptr, c_int32_t
       type(c_ptr), value :: hs, cs
@@ -3979,6 +4008,11 @@ call msg('accuracy, nop',iComputationAccuracy, iStat )
     ccol_state = mode
     ccol_dev_init = .false.
     call msg('GPU column chemistry ' // trim(chEnv) // ': nip, nft', nip, nft)
+    do i = 1, meteo_input%nQuantities
+      call msg('GPU column chemistry meteo input ' // trim(fu_quantity_short_string(meteo_input%quantity(i))) // &
+             & ' (type, buffer index, multi-level):', (/meteo_input%q_type(i), meteo_input%idx(i), &
+             & merge(1, 0, fu_multi_level_quantity(meteo_input%quantity(i)))/))
+    end do
 
   contains
 
@@ -4032,8 +4066,9 @@ call msg('accuracy, nop',iComputationAccuracy, iStat )
   !************************************************************************************
 
   subroutine ccol_pack(mapTransport, meteo_input, met_buf, disp_buf, pHorizInterpStruct, pVertInterpStruct, &
-                     & ifHorizInterp, ifVertInterp, ind_dz, now)
-    ! Meteo columns, column values and cell volumes of this step into the pinned arrays
+                     & ifHorizInterp, ifVertInterp, ind_dz, now, metMode)
+    ! Meteo columns, column values and cell volumes of this step into the pinned arrays.
+    ! metMode 1: of the meteo, only the quantities computed on the host for the GPU meteo columns (cmet_v2)
     implicit none
     type(Tmass_map), intent(in) :: mapTransport
     type(Tmeteo_input), intent(in) :: meteo_input
@@ -4043,22 +4078,39 @@ call msg('accuracy, nop',iComputationAccuracy, iStat )
     logical, intent(in) :: ifHorizInterp, ifVertInterp
     integer, intent(in) :: ind_dz
     type(silja_time), intent(in) :: now
-    integer :: ix, iy, i1d, i3d, nx
+    integer, intent(in) :: metMode
+    integer :: ix, iy, i1d, i3d, nx, j, iQ, ncol
     real :: lat, lon, dz
     real, dimension(:), pointer :: cell_size_x, cell_size_y, dz_past, dz_future
 
     cell_size_x => fu_grid_data(dispersion_cell_x_size_fld)
     cell_size_y => fu_grid_data(dispersion_cell_y_size_fld)
     nx = mapTransport%nx
+    ncol = nx * mapTransport%ny
     !$OMP PARALLEL DO collapse(2) schedule(guided) DEFAULT(SHARED) PRIVATE(ix, iy, i1d, i3d, lat, lon, dz, &
-    !$OMP & dz_past, dz_future)
+    !$OMP & dz_past, dz_future, j, iQ)
     do iy = 1, mapTransport%ny
       do ix = 1, nx
         if (error) cycle
         i1d = (iy-1)*nx + ix
-        call fill_in_meteo_input_column(meteo_input, ccol_met(:,:,i1d), met_buf, disp_buf, &
-                                      & ix, iy, mapTransport%n3d, pHorizInterpStruct, pVertInterpStruct, &
-                                      & ifHorizInterp, ifVertInterp)
+        if (metMode == 0) then
+          call fill_in_meteo_input_column(meteo_input, ccol_met(:,:,i1d), met_buf, disp_buf, &
+                                        & ix, iy, mapTransport%n3d, pHorizInterpStruct, pVertInterpStruct, &
+                                        & ifHorizInterp, ifVertInterp)
+        else
+          do j = 1, cmet_n2      ! as fill_in_meteo_input_column for the lowest level (copied upwards)
+            iQ = cmet_iq(cmet_n3 + cmet_nd + j)
+            if (meteo_input%q_type(iQ) == meteo_dynamic_flag .or. &
+              & meteo_input%q_type(iQ) == meteo_single_time_flag) then
+              cmet_v2((j-1)*ncol + i1d) = fu_get_value(met_buf, meteo_input%idx(iQ), nx_meteo, ix, iy, 1, &
+                                                     & pHorizInterpStruct, pVertInterpStruct, &
+                                                     & ifHorizInterp, ifVertInterp)
+            else
+              cmet_v2((j-1)*ncol + i1d) = fu_get_value(disp_buf, meteo_input%idx(iQ), nx_dispersion, ix, iy, 1, &
+                                                     & pHorizInterpStruct, pVertInterpStruct, .false., .false.)
+            endif
+          end do
+        endif
         lat = fu_lat_geographical_from_grid(real(ix), real(iy), dispersion_grid)
         lon = fu_lon_geographical_from_grid(real(ix), real(iy), dispersion_grid)
         ccol_colf(1, i1d) = lat
@@ -4102,6 +4154,7 @@ call msg('accuracy, nop',iComputationAccuracy, iStat )
     integer(c_int32_t) :: ires, imode
     integer :: nc, ncol, nx, ny, ix, iy, i1d, nsp
     real(c_float), dimension(:), allocatable, target :: tmp
+    character(len=32) :: chEnv
 
     hs = fu_cb5_transport_handle()
     cbh = fu_cb5_gpu_handle()
@@ -4111,10 +4164,33 @@ call msg('accuracy, nop',iComputationAccuracy, iStat )
     nx = mapTransport%nx
     ny = mapTransport%ny
 
-    call ccol_pack(mapTransport, meteo_input, met_buf, disp_buf, pHorizInterpStruct, pVertInterpStruct, &
-                 & ifHorizInterp, ifVertInterp, ind_dz, now)
+    call start_count('ccol_pack')
+    if (cmet_mode < 0) then
+      call get_environment_variable('SILAM_GPU_CMET', chEnv)
+      cmet_mode = 1                                   ! default: GPU (bit-identical to the CPU columns)
+      if (trim(chEnv) == '0') cmet_mode = 0
+      if (trim(chEnv) == 'check') cmet_mode = 2
+      if (cmet_mode > 0) call cmet_gpu_setup(meteo_input, met_buf, disp_buf, pHorizInterpStruct, &
+                                           & pVertInterpStruct, ifHorizInterp, ifVertInterp, nx, ny)
+      if (error) return
+    endif
+    if (cmet_mode > 0) then
+      call cmet_gpu_refresh(meteo_input, met_buf, disp_buf, pHorizInterpStruct, pVertInterpStruct, &
+                          & ifHorizInterp, ifVertInterp, nx, ny)
+      if (error) return
+    endif
+    if (cmet_mode /= 1) call ccol_pack(mapTransport, meteo_input, met_buf, disp_buf, pHorizInterpStruct, &
+                                     & pVertInterpStruct, ifHorizInterp, ifVertInterp, ind_dz, now, 0)
+    if (cmet_mode > 0) call ccol_pack(mapTransport, meteo_input, met_buf, disp_buf, pHorizInterpStruct, &
+                                    & pVertInterpStruct, ifHorizInterp, ifVertInterp, ind_dz, now, 1)
     if (error) return
-    ires = c_ccol_put(hs, ccol_cs, 0_c_int32_t)
+    ires = c_ccol_put(hs, ccol_cs, merge(4_c_int32_t, 0_c_int32_t, cmet_mode == 1))
+    if (cmet_mode > 0) then
+      ires = ires + c_cmet_put(hs, ccol_cs, 3_c_int32_t, c_loc(cmet_v2)) + &
+           & c_cmet_run(hs, ccol_cs, real(met_buf%weight_past, c_float), real(disp_buf%weight_past, c_float))
+      if (cmet_mode == 2) call cmet_gpu_compare(meteo_input, hs)
+    endif
+    call stop_count('ccol_pack')
     if (ccol_state == 2 .or. .not. ccol_dev_init) then   ! h_start and the attenuations from the host
       ccol_hst(1:ccol_nz, 1:ncol) = reshape(cb4_h_start_array, (/ccol_nz, ncol/))
       ccol_att(1, :) = reshape(aer_att_surf(1:nx,1:ny), (/ncol/))
@@ -4461,5 +4537,212 @@ call msg('accuracy, nop',iComputationAccuracy, iStat )
       if (ires /= 0) call set_error('ccol_ocd failed', sub_name)
     endif
   end subroutine ccol_optical_column_depth
+
+
+  !************************************************************************************
+  !
+  ! Meteo columns of the GPU column chemistry built on the GPU (SILAM_GPU_CMET)
+  !
+  !************************************************************************************
+
+  subroutine cmet_gpu_setup(meteo_input, met_buf, disp_buf, pHorizInterpStruct, pVertInterpStruct, &
+                          & ifHorizInterp, ifVertInterp, nx, ny)
+    ! Sort the quantities (meteo 3D interpolated, dispersion 3D, host), horizontal weights, buffers
+    implicit none
+    type(Tmeteo_input), intent(in) :: meteo_input
+    type(Tfield_buffer), pointer :: met_buf, disp_buf
+    type(THorizInterpStruct), intent(in) :: pHorizInterpStruct
+    type(TVertInterpStruct), intent(in) :: pVertInterpStruct
+    logical, intent(in) :: ifHorizInterp, ifVertInterp
+    integer, intent(in) :: nx, ny
+    integer :: iQ, nq, kind, ncol, nz, ix, iy, i1d, ch
+    integer, dimension(:), allocatable :: kinds
+    integer(c_int32_t), dimension(:), allocatable, target :: q
+    real(c_float), dimension(:,:), allocatable, target :: wh
+    logical :: ok
+    character(len=*), parameter :: sub_name = 'cmet_gpu_setup'
+
+    nq = meteo_input%nQuantities
+    ncol = nx * ny
+    nz = ccol_nz
+    allocate(kinds(nq), cmet_iq(nq), q(max(nq,1)))
+    do iQ = 1, nq     ! 1 meteo 3D, 2 dispersion 3D, 3 host
+      kinds(iQ) = 3
+      if (fu_multi_level_quantity(meteo_input%quantity(iQ))) then
+        if (meteo_input%q_type(iQ) == meteo_dynamic_flag .or. meteo_input%q_type(iQ) == meteo_single_time_flag) then
+          if (met_buf%p4d(meteo_input%idx(iQ))%past%p2d(1)%ifReady) kinds(iQ) = 1
+        else
+          if (disp_buf%p4d(meteo_input%idx(iQ))%past%p2d(1)%ifReady) kinds(iQ) = 2
+        endif
+      endif
+    end do
+    cmet_n3 = count(kinds == 1)
+    cmet_nd = count(kinds == 2)
+    cmet_n2 = count(kinds == 3)
+    nq = 0
+    do kind = 1, 3
+      do iQ = 1, meteo_input%nQuantities
+        if (kinds(iQ) == kind) then
+          nq = nq + 1
+          cmet_iq(nq) = iQ
+          q(nq) = iQ - 1
+        endif
+      end do
+    end do
+    cmet_nhc = 1
+    if (ifHorizInterp) cmet_nhc = pHorizInterpStruct%nCoefs
+    cmet_nvc = 1
+    ok = .true.
+    if (ifVertInterp .and. cmet_n3 > 0) then
+      cmet_nvc = pVertInterpStruct%nCoefs
+      ok = associated(pVertInterpStruct%indLev) .and. associated(pVertInterpStruct%weight)
+      if (ok) ok = size(pVertInterpStruct%indLev, 2) == nx .and. size(pVertInterpStruct%indLev, 3) == ny .and. &
+                 & size(pVertInterpStruct%indLev, 4) >= nz
+    endif
+    if (.not. ok) then
+      call msg_warning('GPU meteo columns not applicable (vertical interpolation): using the CPU', sub_name)
+      cmet_mode = 0
+      return
+    endif
+    allocate(wh(cmet_nhc, ncol))
+    do iy = 1, ny
+      do ix = 1, nx
+        i1d = ix + (iy-1)*nx
+        do ch = 1, cmet_nhc
+          if (ifHorizInterp) then
+            wh(ch, i1d) = pHorizInterpStruct%weight(ch, ix, iy)
+          else
+            wh(ch, i1d) = 1.
+          endif
+        end do
+      end do
+    end do
+    allocate(cmet_g(max(1, 2*cmet_nhc*cmet_nvc*ncol*nz*cmet_n3)), cmet_d(max(1, 2*ncol*nz*cmet_nd)), &
+           & cmet_wv(cmet_nvc*ncol*nz), cmet_v2(max(1, ncol*cmet_n2)))
+    if (c_cmet_setup(fu_cb5_transport_handle(), ccol_cs, int(cmet_n3, c_int32_t), int(cmet_nd, c_int32_t), &
+                   & int(cmet_n2, c_int32_t), int(cmet_nhc, c_int32_t), int(cmet_nvc, c_int32_t), &
+                   & c_loc(q), c_loc(wh)) /= 0) then
+      call msg_warning('GPU meteo columns could not be set up (GPU memory?): using the CPU', sub_name)
+      deallocate(cmet_g, cmet_d, cmet_wv, cmet_v2)
+      cmet_mode = 0
+      return
+    endif
+    cmet_key = -1.
+    call msg('GPU meteo columns, mode, meteo 3D, dispersion 3D, host, coefficients horizontal, vertical:', &
+           & (/cmet_mode, cmet_n3, cmet_nd, cmet_n2, cmet_nhc, cmet_nvc/))
+  end subroutine cmet_gpu_setup
+
+
+  !************************************************************************************
+
+  subroutine cmet_gpu_refresh(meteo_input, met_buf, disp_buf, pHorizInterpStruct, pVertInterpStruct, &
+                            & ifHorizInterp, ifVertInterp, nx, ny)
+    ! Past and future source values of every cell gathered and uploaded when the buffers move on
+    implicit none
+    type(Tmeteo_input), intent(in) :: meteo_input
+    type(Tfield_buffer), pointer :: met_buf, disp_buf
+    type(THorizInterpStruct), intent(in) :: pHorizInterpStruct
+    type(TVertInterpStruct), intent(in) :: pVertInterpStruct
+    logical, intent(in) :: ifHorizInterp, ifVertInterp
+    integer, intent(in) :: nx, ny
+    real(kind=8), dimension(12) :: key
+    integer :: ncol, nz, i, iQ, ix, iy, i1d, iLev, cv, ch, k, cell, o, idx
+    integer(c_int32_t) :: ires
+    type(c_ptr) :: hs
+
+    ncol = nx * ny
+    nz = ccol_nz
+    key = 0.
+    key(1) = silja_time_to_real8(met_buf%time_past)
+    key(2) = silja_time_to_real8(met_buf%time_future)
+    key(3) = silja_time_to_real8(disp_buf%time_past)
+    key(4) = silja_time_to_real8(disp_buf%time_future)
+    if (ifVertInterp .and. cmet_n3 > 0) key(5) = silja_time_to_real8(pVertInterpStruct%lastCoefUpdate)
+    if (cmet_n3 > 0) then
+      idx = meteo_input%idx(cmet_iq(1))
+      key(6) = real(transfer(c_loc(met_buf%p4d(idx)%past%p2d(1)%ptr(1)), 0_c_intptr_t), 8)
+      key(7) = real(transfer(c_loc(met_buf%p4d(idx)%future%p2d(1)%ptr(1)), 0_c_intptr_t), 8)
+    endif
+    if (cmet_nd > 0) then
+      idx = meteo_input%idx(cmet_iq(cmet_n3 + 1))
+      key(8) = real(transfer(c_loc(disp_buf%p4d(idx)%past%p2d(1)%ptr(1)), 0_c_intptr_t), 8)
+      key(9) = real(transfer(c_loc(disp_buf%p4d(idx)%future%p2d(1)%ptr(1)), 0_c_intptr_t), 8)
+    endif
+    if (all(key == cmet_key)) return
+    call msg('GPU meteo columns: gathering the past and future fields')
+    !$OMP PARALLEL DO collapse(2) DEFAULT(SHARED) PRIVATE(ix, iy, i1d, i, iQ, idx, iLev, cv, ch, k, cell, o)
+    do iy = 1, ny
+      do ix = 1, nx
+        i1d = ix + (iy-1)*nx
+        do iLev = 1, nz
+          do cv = 1, cmet_nvc
+            o = ((iLev-1)*ncol + i1d - 1)*cmet_nvc + cv
+            if (ifVertInterp .and. cmet_n3 > 0) then
+              cmet_wv(o) = pVertInterpStruct%weight(cv, ix, iy, iLev)
+            else
+              cmet_wv(o) = 1.
+            endif
+          end do
+          do i = 1, cmet_n3
+            idx = meteo_input%idx(cmet_iq(i))
+            do cv = 1, cmet_nvc
+              k = iLev
+              if (ifVertInterp) k = pVertInterpStruct%indLev(cv, ix, iy, iLev)
+              do ch = 1, cmet_nhc
+                if (ifHorizInterp) then
+                  cell = pHorizInterpStruct%indX(ch, ix, iy) + (pHorizInterpStruct%indY(ch, ix, iy) - 1) * nx_meteo
+                else
+                  cell = ix + (iy-1) * nx_meteo
+                endif
+                o = (((((i-1)*nz + iLev-1)*ncol + i1d-1)*cmet_nvc + cv-1)*cmet_nhc + ch-1)*2 + 1
+                cmet_g(o) = met_buf%p4d(idx)%past%p2d(k)%ptr(cell)
+                cmet_g(o+1) = met_buf%p4d(idx)%future%p2d(k)%ptr(cell)
+              end do
+            end do
+          end do
+          do i = 1, cmet_nd
+            idx = meteo_input%idx(cmet_iq(cmet_n3 + i))
+            o = (((i-1)*nz + iLev-1)*ncol + i1d-1)*2 + 1
+            cmet_d(o) = disp_buf%p4d(idx)%past%p2d(iLev)%ptr(i1d)
+            cmet_d(o+1) = disp_buf%p4d(idx)%future%p2d(iLev)%ptr(i1d)
+          end do
+        end do
+      end do
+    end do
+    !$OMP END PARALLEL DO
+    hs = fu_cb5_transport_handle()
+    ires = c_cmet_put(hs, ccol_cs, 0_c_int32_t, c_loc(cmet_g)) + c_cmet_put(hs, ccol_cs, 1_c_int32_t, c_loc(cmet_d)) + &
+         & c_cmet_put(hs, ccol_cs, 2_c_int32_t, c_loc(cmet_wv))
+    if (ires /= 0) then
+      call set_error('GPU meteo columns: upload failed', 'cmet_gpu_refresh')
+      return
+    endif
+    cmet_key = key
+  end subroutine cmet_gpu_refresh
+
+
+  !************************************************************************************
+
+  subroutine cmet_gpu_compare(meteo_input, hs)
+    ! Check mode: the device met record against the host one (ccol_met), per quantity
+    implicit none
+    type(Tmeteo_input), intent(in) :: meteo_input
+    type(c_ptr), intent(in) :: hs
+    real(c_float), dimension(:,:,:), allocatable, target :: gm
+    integer :: iQ, nd
+    real :: dmax
+
+    allocate(gm(ccol_nmet, ccol_nz, ccol_ncol))
+    if (c_cmet_get(hs, ccol_cs, c_loc(gm)) /= 0) then
+      call set_error('cmet_get failed', 'cmet_gpu_compare')
+      return
+    endif
+    do iQ = 1, meteo_input%nQuantities
+      nd = count(gm(iQ,:,:) /= ccol_met(iQ,:,:))
+      dmax = maxval(abs(gm(iQ,:,:) - ccol_met(iQ,:,:)) / max(abs(ccol_met(iQ,:,:)), 1e-30))
+      call msg('GPU meteo columns check ' // trim(fu_quantity_short_string(meteo_input%quantity(iQ))) // &
+             & ': differing values, max relative difference', nd, dmax)
+    end do
+  end subroutine cmet_gpu_compare
 
 end module chemistry_manager
