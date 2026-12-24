@@ -199,6 +199,8 @@ MODULE advection_eulerian_v5
   integer(c_int32_t), dimension(:,:), allocatable, target, private, save :: vg_spi, vg_cv
   integer(c_int32_t), dimension(:), allocatable, target, private, save :: vg_err
   integer, dimension(:), allocatable, private, save :: vg_imet, vg_deplist, vg_depidx
+  integer, private, save :: vadv_vd_state = -1     ! fast mode deposition velocities: -1 not set, 0 CPU, 1 GPU
+  real, dimension(:,:), allocatable, target, private, save :: vg_vdin, vg_vdsp
 
   interface
     function c_vadv_create(h, nzm, ngas, ndep, nbt) bind(C, name='vadv_create') result(v)
@@ -220,6 +222,18 @@ MODULE advection_eulerian_v5
       type(c_ptr), value :: h, v, vd, ddep, res, err
       integer(c_int32_t) :: r
     end function c_vadv_phase2
+    function c_vadv_vd_setup(h, v, sp) bind(C, name='vadv_vd_setup') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h, v, sp
+      integer(c_int32_t) :: r
+    end function c_vadv_vd_setup
+    function c_vadv_vd_run(h, v, vin, julian_day, tf, tsign) bind(C, name='vadv_vd_run') result(r)
+      import :: c_ptr, c_int32_t, c_float
+      type(c_ptr), value :: h, v, vin
+      integer(c_int32_t), value :: julian_day, tf
+      real(c_float), value :: tsign
+      integer(c_int32_t) :: r
+    end function c_vadv_vd_run
     function c_hadv_create(nsp, nsrc, nz, nx, ny, nbmax) bind(C, name='hadv_create') result(h)
       import :: c_ptr, c_int32_t
       integer(c_int32_t), value :: nsp, nsrc, nz, nx, ny, nbmax
@@ -6003,6 +6017,7 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
     nss = nSp*nSrc
     nres = hadv_npart*nLev*nss + 2*nLev
 
+    call start_count('hadv_prep')
     iTimesign = sign(1,int(seconds))
     arMinAdvMass => fu_low_mass_threshold(chem_rules)
     iArrPtr => pDispBuf%buffer_quantities
@@ -6016,16 +6031,14 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
     !
     ! Pack winds and air masses (same expressions as adv_euler_Galp_xy_v5)
     !
-    !$OMP PARALLEL DO DEFAULT(NONE) PRIVATE(iLev, iy, ix, i1d, iw, L, wp_, wf_, wa_, mp_, mf_) &
-    !$OMP & SHARED(nLev, nx, ny, pDispBuf, u_ind, v_ind, uadj_ind, vadj_ind, m_ind, weight_past, iTimesign, &
-    !$OMP &        hg_windx, hg_windy, hg_cmx, hg_cmy)
+    !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iLev, iy, ix, L, i1d, wp_, wf_, wa_, mp_, mf_) COLLAPSE(2)
     do iLev = 1, nLev
-      wp_ => pDispBuf%p4d(u_ind)%past%p2d(ilev)%ptr
-      wf_ => pDispBuf%p4d(u_ind)%future%p2d(ilev)%ptr
-      wa_ => pDispBuf%p4d(uadj_ind)%present%p2d(ilev)%ptr
-      mp_ => pDispBuf%p4d(m_ind)%past%p2d(ilev)%ptr
-      mf_ => pDispBuf%p4d(m_ind)%future%p2d(ilev)%ptr
       do iy = 1, ny
+        wp_ => pDispBuf%p4d(u_ind)%past%p2d(ilev)%ptr
+        wf_ => pDispBuf%p4d(u_ind)%future%p2d(ilev)%ptr
+        wa_ => pDispBuf%p4d(uadj_ind)%present%p2d(ilev)%ptr
+        mp_ => pDispBuf%p4d(m_ind)%past%p2d(ilev)%ptr
+        mf_ => pDispBuf%p4d(m_ind)%future%p2d(ilev)%ptr
         L = (iy-1) + ny*(iLev-1)
         ix = (iy-1) * (nx+1) + 1
         i1d = (iy-1) * nx + 1
@@ -6033,10 +6046,16 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
                                            & wf_(ix:ix+nx) * (1.-weight_past) + wa_(ix:ix+nx))
         hg_cmx(L*nx+1:L*nx+nx) = mp_(i1d:i1d+nx-1) * weight_past + mf_(i1d:i1d+nx-1) * (1.-weight_past)
       end do
-      wp_ => pDispBuf%p4d(v_ind)%past%p2d(ilev)%ptr
-      wf_ => pDispBuf%p4d(v_ind)%future%p2d(ilev)%ptr
-      wa_ => pDispBuf%p4d(vadj_ind)%present%p2d(ilev)%ptr
+    end do
+    !$OMP END PARALLEL DO
+    !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(iLev, iy, ix, L, i1d, wp_, wf_, wa_, mp_, mf_) COLLAPSE(2)
+    do iLev = 1, nLev
       do ix = 1, nx
+        mp_ => pDispBuf%p4d(m_ind)%past%p2d(ilev)%ptr
+        mf_ => pDispBuf%p4d(m_ind)%future%p2d(ilev)%ptr
+        wp_ => pDispBuf%p4d(v_ind)%past%p2d(ilev)%ptr
+        wf_ => pDispBuf%p4d(v_ind)%future%p2d(ilev)%ptr
+        wa_ => pDispBuf%p4d(vadj_ind)%present%p2d(ilev)%ptr
         L = (ix-1) + nx*(iLev-1)
         do iy = 1, ny
           i1d = ix + (iy-1) * nx
@@ -6080,6 +6099,7 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
     end do
     ione = -1
     if (pBBuf%iOnesSp /= int_missing) ione = pBBuf%iOnesSp - 1
+    call stop_count('hadv_prep')
 
     ires = 0
     if (.not. gpu_maps_dev) &
@@ -6136,6 +6156,7 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
       return
     endif
 
+    call start_count('hadv_run')
     ires = c_hadv_run_xy(hadv_h, real(seconds, c_float), merge(1_c_int32_t, 0_c_int32_t, ifXfirst), &
                        & merge(1_c_int32_t, 0_c_int32_t, ifMoments), merge(1_c_int32_t, 0_c_int32_t, have_negatives), &
                        & real(CMrelax, c_float), real(FWfac, c_float), int(bt(1), c_int32_t), &
@@ -6149,6 +6170,7 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
       call set_error('GPU horizontal advection failed', sub_name)
       return
     endif
+    call stop_count('hadv_run')
     if (gpu_keep_req .and. hadv_mode == 1 .and. vadv_mode /= 3) then
       gpu_maps_dev = .true.          ! the next transport step continues on the device
     else
@@ -6452,6 +6474,9 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
     real(r8k) :: dsum(2), dmax
     character(len=32) :: chEnv
     character(len=*), parameter :: sub_name = 'adv_diffusion_vertical_v5_gpu'
+    real, dimension(16) :: vmet
+    type(Tgas_deposition_param), pointer :: DepData
+    type(c_ptr) :: pvd
 
     ifDone = .false.
     if (hadv_mode < 0) then
@@ -6610,6 +6635,7 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
     !
     ! Column parameters, as in adv_diffusion_vertical_v5
     !
+    call start_count('vadv_fill')
     allocate(cmaxv(nz))
     cmaxv = 0.
     nBadMet = 0
@@ -6752,6 +6778,8 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
       if (error) return
     endif
 
+    call stop_count('vadv_fill')
+    call start_count('vadv_phase1')
     ires = c_vadv_phase1(hadv_h, vadv_h, c_loc(vg_colf), c_loc(vg_cold), c_loc(vg_abm), c_loc(vg_spi), &
                        & c_loc(vg_spf), c_loc(vg_bnd), real(seconds, c_float), real(timeSign, c_float), &
                        & merge(1_c_int32_t, 0_c_int32_t, ifAdvFirst), merge(1_c_int32_t, 0_c_int32_t, ifMomIn), &
@@ -6768,6 +6796,72 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
     !
     ! Surface resistances and deposition velocities, as in adv_diffusion_vertical_v5
     !
+    call stop_count('vadv_phase1')
+    call start_count('vadv_rs_vd')
+    if (vadv_vd_state < 0) then
+      ! Fast mode with get_Rs_2013 and KS2011[_TF]: Rs and vd on the GPU
+      vadv_vd_state = 0
+      call get_environment_variable('SILAM_GPU_FAST', chEnv)
+      if (trim(chEnv) == '1' .and. hadv_mode == 1 .and. ndep > 0 .and. deprules%RsType == DryD_Rs_2013 .and. &
+        & (deprules%DryDepType == DryD_KS2011 .or. deprules%DryDepType == DryD_KS2011_TF)) then
+        allocate(vg_vdsp(12, ndep), vg_vdin(21, ncol))
+        vg_vdsp = 0.
+        do idep = 1, ndep
+          iSp = vg_deplist(idep)
+          if (idep <= deprules%nGasesDepositing) then
+            DepData => fu_gas_deposition_param(pDispFlds%species(iSp)%material)
+            vg_vdsp(1, idep) = 1.
+            vg_vdsp(2, idep) = DepData%Henry_const_298K
+            vg_vdsp(3, idep) = DepData%Henry_const_T_dep
+            vg_vdsp(4, idep) = DepData%Wesely_f0
+            vg_vdsp(5, idep) = fu_gas_molecular_diffusivity_air(pDispFlds%species(iSp)%material)
+            if (iSp == indHNO3) vg_vdsp(6, idep) = 1.
+            if (iSp == indNH3) vg_vdsp(6, idep) = 2.
+            if (iSp == indSO2) vg_vdsp(6, idep) = 3.
+          else
+            call get_wet_particle_param(pDispFlds%species(iSp)%material, ifAer, dens, alpha, beta, deliq)
+            vg_vdsp(1, idep) = 2.
+            vg_vdsp(7, idep) = fu_massmean_d(pDispFlds%species(iSp)%mode)
+            vg_vdsp(8:11, idep) = (/deliq, dens, alpha, beta/)
+            vg_vdsp(12, idep) = merge(1., 0., ifAer)
+          endif
+        end do
+        if (c_vadv_vd_setup(hadv_h, vadv_h, c_loc(vg_vdsp)) == 0) then
+          vadv_vd_state = 1
+          call msg('GPU deposition velocities (fast mode), depositing species:', ndep)
+        else
+          call msg_warning('GPU deposition velocities could not be set up: using the CPU', sub_name)
+        endif
+      endif
+    endif
+    if (vadv_vd_state == 1) then
+      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(ix, iy, icol, vmet, lat, lon) COLLAPSE(2)
+      do iy = 1, ny
+        do ix = 1, nx
+          icol = ix + (iy-1)*nx
+          call dep_gpu_met_column(vg_imet(icol), weight_past, vmet)
+          vg_vdin(1:16, icol) = vmet
+          vg_vdin(17, icol) = aer_att_surf(ix,iy)
+          vg_vdin(18, icol) = cld_att_surf(ix,iy)
+          vg_vdin(19, icol) = aer_att_0(ix,iy)
+          vg_vdin(20, icol) = cld_att_0(ix,iy)
+          lat = fu_lat_geographical_from_grid(real(ix), real(iy), dispersion_grid)
+          lon = fu_lon_geographical_from_grid(real(ix), real(iy), dispersion_grid)
+          vg_vdin(21, icol) = fu_solar_zenith_angle_cos(lon, lat, now)
+        end do
+      end do
+      !$OMP END PARALLEL DO
+      ires = c_vadv_vd_run(hadv_h, vadv_h, c_loc(vg_vdin), int(julian_day, c_int32_t), &
+                         & merge(1_c_int32_t, 0_c_int32_t, deprules%DryDepType == DryD_KS2011_TF), &
+                         & real(timeSign, c_float))
+      if (ires /= 0) then
+        call set_error('vadv_vd_run failed', sub_name)
+        return
+      endif
+      call msg_warning('Tuned Rs values used','adv_diffusion_vertical_v5')   ! as get_Rs_2013 on the CPU
+      pvd = c_null_ptr
+    else
+    pvd = c_loc(vg_vd)
     nBadRs = 0
     ifTunedAny = .false.
     !$OMP PARALLEL DEFAULT(SHARED) PRIVATE(ix, iy, icol, idep, iSp, iSrc, indexMeteo, lat, lon, cosza, &
@@ -6819,8 +6913,11 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
       return
     endif
     if (ifTunedAny) call msg_warning('Tuned Rs values used','adv_diffusion_vertical_v5')
+    endif   ! CPU deposition velocities
 
-    ires = c_vadv_phase2(hadv_h, vadv_h, c_loc(vg_vd), c_loc(vg_ddep), c_loc(vg_res), c_loc(vg_err))
+    call stop_count('vadv_rs_vd')
+    call start_count('vadv_phase2')
+    ires = c_vadv_phase2(hadv_h, vadv_h, pvd, c_loc(vg_ddep), c_loc(vg_res), c_loc(vg_err))
     if (ires /= 0) then
       call msg('GPU vertical error flags (cm fixed, cm bad, bnd neg, slab neg, zc msg, zc bad, cellboundaries, ' // &
              & 'bottom mass, cm out, diff B, diff mass, R neg, strange cm, meteo level):', vg_err)
@@ -6894,6 +6991,7 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
                            & c_loc(moment_y%arM(1,1,1,1,1)), c_loc(moment_z%arM(1,1,1,1,1)))
       gpu_maps_dev = .false.
     endif
+    call stop_count('vadv_phase2')
     !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(ix, iy, icol, idep, iSp, iSrc)
     do iy = 1, ny
       do ix = 1, nx

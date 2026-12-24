@@ -43,6 +43,7 @@ module depositions
   public get_Rs
   public get_Rs_2013
   public fu_get_vd
+  public dep_gpu_met_column  ! the meteo of get_Rs_2013 / fu_get_vd for the GPU (fast mode)
 !    public check_deposition_rules
   public get_settling_motion_species
   public make_deposition_lagr
@@ -5415,6 +5416,39 @@ end function fu_settling_vel
       endif
     end do
   end subroutine scav_gpu_params
+
+
+  !************************************************************************************
+
+  subroutine dep_gpu_met_column(indexMeteo, weight_past, v)
+    !
+    ! The 2D meteo used by get_Rs_2013 and fu_get_vd at one meteo cell, in the order of adv/vdep.mojo:
+    ! t2, ps, u*, 1/L, land fraction, z0, sensible heat flux, precipitation, RH of the lowest level,
+    ! RH 2m, snow depth, LAI, stomatal conductance, total cloud, canopy height, soil moisture.
+    !
+    implicit none
+    integer, intent(in) :: indexMeteo
+    real, intent(in) :: weight_past
+    real, dimension(16), intent(out) :: v
+    v = 0.
+    if (associated(pMetTempr2m)) v(1) = pMetTempr2m(indexMeteo)
+    if (associated(pMetSrfPressure)) v(2) = pMetSrfPressure(indexMeteo)
+    if (associated(pMetFricVel)) v(3) = pMetFricVel(indexMeteo)
+    if (associated(pMetMO_Len_inv)) v(4) = pMetMO_Len_inv(indexMeteo)
+    if (associated(pMetLandFr)) v(5) = pMetLandFr(indexMeteo)
+    if (associated(pMetSrfRoughMeteo)) v(6) = pMetSrfRoughMeteo(indexMeteo)
+    if (associated(pMetSensHF)) v(7) = pMetSensHF(indexMeteo)
+    if (associated(pMetPrecTot)) v(8) = pMetPrecTot(indexMeteo)
+    if (associated(fldRelHumidity)) v(9) = fldRelHumidity%past%p2d(1)%ptr(indexMeteo) * weight_past + &
+                                         & fldRelHumidity%future%p2d(1)%ptr(indexMeteo) * (1.-weight_past)
+    if (associated(pMetRh2m)) v(10) = pMetRh2m(indexMeteo)
+    if (associated(pMetSnowDepth)) v(11) = pMetSnowDepth(indexMeteo)
+    if (associated(pMetLAI)) v(12) = pMetLAI(indexMeteo)
+    if (associated(pMetGsto)) v(13) = pMetGsto(indexMeteo)
+    if (associated(pMetTotCloud)) v(14) = pMetTotCloud(indexMeteo)
+    if (associated(pCanopyHeight)) v(15) = pCanopyHeight(indexMeteo)
+    if (associated(pMetSoilMoisture)) v(16) = pMetSoilMoisture(indexMeteo)
+  end subroutine dep_gpu_met_column
 
 end module depositions
 
