@@ -11,10 +11,13 @@
 from std.memory import alloc, stack_allocation
 from std.math import exp, log, fma
 from std.time import perf_counter_ns
+from std.sys import llvm_intrinsic
+from std.atomic import Atomic
 from std.os import getenv
 from max.gpu import global_idx, block_idx, thread_idx, barrier
-from max.gpu.memory import AddressSpace
-from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer
+from max.gpu.sync import syncwarp
+from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group, async_copy_wait_all
+from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer, Attribute
 from std.ffi import OwnedDLHandle
 from adv.fmath import cbrtf_glibc, expf_glibc, fsqrt, exp_glibc, log_glibc, XP
 from adv.glibc_tables import EXP_TAB, LOG_TAB, GLIBC_TAB_N
@@ -53,6 +56,20 @@ comptime EV_LOOP = 2         # full piece of the slab in ixto: a = SS1, b = BL o
 comptime EV_LEFT = 3         # leftover piece: a = SS1, b = BL offset, c = SS, d = dx
 comptime EV_CAP = 3          # events per cell reserved (+8 per line); slabs of contiguous cells give < 2n+2
 
+comptime TILE = 8             # cells per shared-memory event tile (trislab_w)
+comptime SHCAP = 32            # events per tile kept in shared memory (else read from global)
+comptime RING = 4              # input cells per lane in the shared ring of trislab_w
+comptime PD = 3                # cells fetched ahead (cp.async) in trislab_w
+
+
+@always_inline
+def hwarps[T: DType]() -> Int:
+    """Warps per block of the tiled spec_kernel: neighbouring memory (consecutive lines), walked in step
+    (a barrier per tile) so that DRAM rows are shared. Bounded by 64K registers and 48 KB of shared memory."""
+    comptime if T == DType.float32:
+        return 12
+    else:
+        return 8
 comptime NPART = 5            # per-thread partial sums: garbage, in_left, in_right, out_left, out_right
 comptime BLOCK = 128
 
@@ -464,6 +481,15 @@ struct Line(TrivialRegisterPassable):
             self.oo2[unsafe_offset=k] = p2
 
     @always_inline
+    def zero(mut self, i: Int):
+        """final(i, 0, 0, 0, 0): garb + 0.0 == garb (garb never is -0.0)."""
+        var k = self.idx(i)
+        self.om[unsafe_offset=k] = 0.0
+        self.omy[unsafe_offset=k] = 0.0
+        self.oo1[unsafe_offset=k] = 0.0
+        self.oo2[unsafe_offset=k] = 0.0
+
+    @always_inline
     def goto(mut self, i: Int):
         if i == self.cur:
             return
@@ -474,7 +500,7 @@ struct Line(TrivialRegisterPassable):
             self.final(self.cur, self.am, self.amo, self.ap1, self.ap2)
             self.hi = self.cur
         for j in range(self.hi + 1, i):
-            self.final(j, 0.0, 0.0, 0.0, 0.0)
+            self.zero(j)
         self.hi = i - 1
         self.cur = i
         self.am = 0.0
@@ -489,7 +515,7 @@ struct Line(TrivialRegisterPassable):
             self.hi = self.cur
             self.cur = 0
         for j in range(self.hi + 1, self.n + 1):
-            self.final(j, 0.0, 0.0, 0.0, 0.0)
+            self.zero(j)
         self.hi = self.n
 
     @always_inline
@@ -513,6 +539,18 @@ struct Line(TrivialRegisterPassable):
         var k = self.idx(i)
         return Cell(self.im[unsafe_offset=k], self.imy[unsafe_offset=k], self.io1[unsafe_offset=k],
                     self.io2[unsafe_offset=k])
+
+    @always_inline
+    def fetch(self, ring: Pointer[Float32, MutUntrackedOrigin, address_space=AddressSpace.SHARED], rbase: Int, i: Int, ilast: Int):
+        """Asynchronous copy of the four input values of cell i (if i <= ilast) to its ring slot; one commit group per call."""
+        if i <= ilast:
+            var k = self.idx(i)
+            var q = rbase + (i % RING) * 128
+            async_copy[4](self.im.unsafe_offset(k).unsafe_address_space_cast[AddressSpace.GLOBAL](), ring.unsafe_offset(q))
+            async_copy[4](self.imy.unsafe_offset(k).unsafe_address_space_cast[AddressSpace.GLOBAL](), ring.unsafe_offset(q + 32))
+            async_copy[4](self.io1.unsafe_offset(k).unsafe_address_space_cast[AddressSpace.GLOBAL](), ring.unsafe_offset(q + 64))
+            async_copy[4](self.io2.unsafe_offset(k).unsafe_address_space_cast[AddressSpace.GLOBAL](), ring.unsafe_offset(q + 96))
+        async_copy_commit_group()
 
     @always_inline
     def fix(self, r: Cell, err: IP) -> Cell:
@@ -806,29 +844,240 @@ def trislab[T: DType](mut ln: Line, xr: DP, xra: DP, xb: Int, ifloop: Bool, cmre
         ln.finish()
 
 
-def spec_kernel[T: DType = DType.float64, MODE: Int = 0](nt: Int64, ntp: Int64, nssp32: Int32, nsp32: Int32, nsrc32: Int32, n32: Int32, nother32: Int32,
+@always_inline
+def trislab_w[T: DType](mut ln: Line, alive_in: Bool, walk_in: Bool, fmi: Int, xr: DP, xra: DP, xb: Int, ifloop: Bool, cmrelax: Float32, err: IP, L: Int,
+            evk: IP, eva: Pointer[Scalar[T], MutAnyOrigin], evb: Pointer[Scalar[T], MutAnyOrigin], evc: Pointer[Scalar[T], MutAnyOrigin], evd: Pointer[Scalar[T], MutAnyOrigin], eve: Pointer[Scalar[T], MutAnyOrigin], evo: IP):
+    """trislab with the cells of a line walked by the whole warp together (all lanes of one line, species
+    in the lanes): the events of TILE cells are staged in shared memory. Lanes that are not alive (padding,
+    species without advection) only take part in the staging. Same arithmetic as trislab.
+    Walking lanes (stream mode; walk_in: every species lane of a warp with some advection) go through the
+    events of every cell, a cell without mass adding zeros (no change: the accumulators start at +0.0 and
+    are never -0.0), so that the output cells of all lanes are finalized together (coalesced stores)."""
+    comptime FT = Scalar[T]
+    var n = ln.n
+    var fzc_max: FT = 1.0 / 6.0
+    var dm = drop_mass()
+    # zero the output line
+    ln.stream = not ifloop
+    var live = alive_in
+    var walk = walk_in and ln.stream
+    if live and not ln.stream:
+        for i in range(1, n + 1):
+            var k = ln.idx(i)
+            ln.om[unsafe_offset=k] = 0.0
+            ln.omy[unsafe_offset=k] = 0.0
+            ln.oo1[unsafe_offset=k] = 0.0
+            ln.oo2[unsafe_offset=k] = 0.0
+    var istart = 1 if ifloop else 0
+    var iend = n if ifloop else n + 1
+    # first advectable mass
+    var ix = istart
+    if live:
+        # = the search over mass_in(istart..iend); fmi: the first cell 1..n found by the prepass
+        if istart == 0 and not (abs(ln.b0.m) < dm):
+            ix = 0
+        elif fmi <= n:
+            ix = fmi
+        elif iend == n + 1 and not (abs(ln.bn.m) < dm):
+            ix = n + 1
+        else:
+            ix = iend + 1
+        if ix > iend:
+            if ln.stream and not walk:
+                ln.finish()
+            live = False
+
+    var eb = L * (EV_CAP * n + 8)
+    var ixto = 0
+    if live and ix == 0:
+        var c0 = ln.b0
+        var ss = FT(xra[unsafe_offset=xb + 0]) - FT(xr[unsafe_offset=xb + 0])
+        ixto = 1
+        while ixto <= n and ss > FT(xr[unsafe_offset=xb + ixto]) - FT(xr[unsafe_offset=xb + 0]):
+            var dxt = FT(xr[unsafe_offset=xb + ixto]) - FT(xr[unsafe_offset=xb + ixto - 1])
+            var f = dxt / ss
+            ln.pset(ixto, f * FT(c0.m), f * FT(c0.p1), f * FT(c0.p2))
+            ixto += 1
+        var ft = FT(xra[unsafe_offset=xb + 0]) - FT(xr[unsafe_offset=xb + ixto - 1])
+        var f = ft / ss
+        ln.pset(ixto, f * FT(c0.m), f * FT(c0.p1), f * FT(c0.p2))
+        var dxt = FT(xr[unsafe_offset=xb + ixto]) - FT(xr[unsafe_offset=xb + ixto - 1])
+        ln.mset(ixto, (flit[T](-0.5) * (1.0 - ft / dxt)) * FT(ln.pmass(ixto)))
+        ix = 1
+
+    # main distribution loop: the species-independent geometry comes from make_events
+    var ilast = min(iend, n)
+    var ob = L * (n + 2)
+    var lane = Int(thread_idx.x) % 32
+    var shb = (Int(thread_idx.x) // 32) * SHCAP
+    var sob = (Int(thread_idx.x) // 32) * (TILE + 1)
+    var sk = stack_allocation[hwarps[T]() * SHCAP, Int32, address_space=AddressSpace.SHARED]()
+    var sa = stack_allocation[hwarps[T]() * SHCAP, Scalar[T], address_space=AddressSpace.SHARED]()
+    var sb = stack_allocation[hwarps[T]() * SHCAP, Scalar[T], address_space=AddressSpace.SHARED]()
+    var sc = stack_allocation[hwarps[T]() * SHCAP, Scalar[T], address_space=AddressSpace.SHARED]()
+    var sd = stack_allocation[hwarps[T]() * SHCAP, Scalar[T], address_space=AddressSpace.SHARED]()
+    var se = stack_allocation[hwarps[T]() * SHCAP, Scalar[T], address_space=AddressSpace.SHARED]()
+    var so = stack_allocation[hwarps[T]() * (TILE + 1), Int32, address_space=AddressSpace.SHARED]()
+    var lstart = ix
+    # input cells come through a per-lane ring in shared memory, PD cells ahead (cp.async)
+    var ring = stack_allocation[hwarps[T]() * RING * 128, Float32, address_space=AddressSpace.SHARED]()
+    var rbase = (Int(thread_idx.x) // 32) * (RING * 128) + lane
+    if live:
+        for q in range(PD):
+            ln.fetch(ring, rbase, lstart + q, ilast)
+    var t0 = 1
+    while t0 <= ilast:
+        var t1 = min(t0 + TILE - 1, ilast)
+        var e0 = Int(evo[unsafe_offset=ob + t0])
+        var cnt = Int(evo[unsafe_offset=ob + t1 + 1]) - e0
+        var use_sh = cnt <= SHCAP
+        var q = lane
+        while q <= t1 - t0 + 1:
+            so[sob + q] = evo[unsafe_offset=ob + t0 + q]
+            q += 32
+        if use_sh:
+            q = lane
+            while q < cnt:
+                var g = eb + e0 + q
+                sk[shb + q] = evk[unsafe_offset=g]
+                sa[shb + q] = eva[unsafe_offset=g]
+                sb[shb + q] = evb[unsafe_offset=g]
+                sc[shb + q] = evc[unsafe_offset=g]
+                sd[shb + q] = evd[unsafe_offset=g]
+                se[shb + q] = eve[unsafe_offset=g]
+                q += 32
+        barrier()
+        for cx in range(t0, t1 + 1):
+            var part = live and cx >= lstart
+            if not part and not walk:
+                continue
+            var c = Cell(0.0, 0.0, 0.0, 0.0)
+            if part:
+                ln.fetch(ring, rbase, cx + PD, ilast)
+                async_copy_wait_group(PD)
+                var rq = rbase + (cx % RING) * 128
+                c = ln.fix(Cell(ring[rq], ring[rq + 32], ring[rq + 64], ring[rq + 96]), err)
+                if c.m == 0.0:
+                    if not walk:
+                        continue
+                    c = Cell(0.0, 0.0, 0.0, 0.0)
+            var fzc = FT(c.cm * cmrelax)
+            if abs(fzc) >= 0.5:
+                set_flag(err, E_ZC_MSG)
+                if ln.haveneg:
+                    fzc = 0.0
+                else:
+                    if abs(fzc) < 0.5001:
+                        fzc = flit[T](0.999) * fzc
+                    else:
+                        set_flag(err, E_ZC_BAD)
+                        if ln.stream:
+                            ln.finish()
+                        live = False
+                        walk = False
+                        continue
+            if not (abs(fzc) < fzc_max):
+                fzc = -fzc_max if fzc < 0.0 else fzc_max
+            var mmrl = 1.0 - 6.0 * fzc
+            var alpha = 12.0 * fzc
+            var e1 = Int(so[sob + cx - t0 + 1])
+            var e = Int(so[sob + cx - t0])
+            while e < e1:
+                var qe = shb + e - e0
+                var kk = Int(sk[qe]) if use_sh else Int(evk[unsafe_offset=eb + e])
+                var kind = kk & 3
+                var ixto = kk >> 2
+                if kind == EV_OUT:
+                    ln.padd32(n + 1, c)
+                elif kind == EV_THIN:
+                    var vb = sb[qe] if use_sh else evb[unsafe_offset=eb + e]
+                    if vb != 0.0 and c.m != 0.0:
+                        set_flag(err, E_SLAB_NEG)
+                    ln.padd32(ixto, c)
+                    if ixto >= 1 and ixto <= n:
+                        var va = sa[qe] if use_sh else eva[unsafe_offset=eb + e]
+                        var vd = sd[qe] if use_sh else evd[unsafe_offset=eb + e]
+                        ln.madd(ixto, (FT(c.m * Float32(0.5)) * va) / vd)
+                else:
+                    var ss1 = sa[qe] if use_sh else eva[unsafe_offset=eb + e]
+                    var fo = sb[qe] if use_sh else evb[unsafe_offset=eb + e]
+                    var vc = sc[qe] if use_sh else evc[unsafe_offset=eb + e]
+                    var vd = sd[qe] if use_sh else evd[unsafe_offset=eb + e]
+                    var ve = se[qe] if use_sh else eve[unsafe_offset=eb + e]
+                    var ft = (mmrl + (flit[T](0.5) * alpha) * ss1) * ss1
+                    ln.padd(ixto, FT(c.m) * ft, FT(c.p1) * ft, FT(c.p2) * ft)
+                    if kind == EV_LOOP:
+                        if ixto > 0:
+                            var inner = (((flit[T](0.5) * mmrl + (alpha * ss1) * FT(RTHIRD)) + (flit[T](0.5) * alpha) * fo) * ss1 +
+                                         mmrl * fo)
+                            ln.madd(ixto, fdiv[T]((FT(c.m) * vc) * inner, vd, ve))
+                        mmrl = mmrl + alpha * ss1
+                    elif ixto <= n and ixto > 0:
+                        var inner = (((ss1 * alpha) * FT(RTHIRD) + 0.5 * (alpha * fo + mmrl)) * ss1 + mmrl * fo) * ss1
+                        ln.madd(ixto, fdiv[T](inner * (FT(c.m) * vc), vd, ve))
+                e += 1
+        barrier()
+        t0 = t1 + 1
+    async_copy_wait_all()
+
+    # right boundary injection
+    if live and not ifloop and ln.bn.m != 0.0:
+        var cn = ln.bn
+        var ss = FT(xr[unsafe_offset=xb + n]) - FT(xra[unsafe_offset=xb + n])
+        ixto = 0
+        while ixto <= n:
+            if FT(xra[unsafe_offset=xb + n]) < FT(xr[unsafe_offset=xb + ixto]):
+                break
+            ixto += 1
+        var ft = FT(xr[unsafe_offset=xb + ixto]) - FT(xra[unsafe_offset=xb + n])
+        var f = ft / ss
+        ln.padd(ixto, f * FT(cn.m), f * FT(cn.p1), f * FT(cn.p2))
+        var dxt = FT(xr[unsafe_offset=xb + ixto]) - FT(xr[unsafe_offset=xb + ixto - 1])
+        ln.madd(ixto, (((flit[T](0.5) * (1.0 - ft / dxt)) * ft) / ss) * FT(cn.m))
+        ixto += 1
+        while ixto <= n:
+            dxt = FT(xr[unsafe_offset=xb + ixto]) - FT(xr[unsafe_offset=xb + ixto - 1])
+            var g = dxt / ss
+            ln.pset(ixto, g * FT(cn.m), g * FT(cn.p1), g * FT(cn.p2))
+            ixto += 1
+    if (live or walk) and ln.stream:
+        ln.finish()
+
+
+def spec_kernel[T: DType = DType.float64, MODE: Int = 0](nt: Int64, ntp: Int64, nssp32: Int32, nsp32: Int32, nsrc32: Int32, n32: Int32, nother32: Int32, levfast32: Int32, tiled32: Int32,
                 sj: Int64, slev: Int64, cs: Int64,
                 im: GP, imy: GP, io1: GP, io2: GP, om: GP, omy: GP, oo1: GP, oo2: GP,
                 xrf: DP, xrt: DP, wind: GP, bndl: GP, bndr: GP, nbl: Int32, nbr: Int32, bspl: IP, bspr: IP,
                 btl: Int32, btr: Int32, ione: Int32, thr: GP, abs_sec: Float32, sec: Float32,
                 ifmom: Int32, haveneg: Int32, cmrelax: Float32, ifloop32: Int32, part: DP, err: IP,
-                evk: IP, eva: DP, evb: DP, evc: DP, evd: DP, eve: DP, evo: IP):
+                evk: IP, eva: DP, evb: DP, evc: DP, evd: DP, eve: DP, evo: IP,
+                prof: Pointer[Int64, MutAnyOrigin], profon: Int32):
     # threads come in lines of nssp >= nsp*nsrc (padded so that a warp does not straddle two lines)
     var tidp = Int(global_idx.x)
-    if tidp >= Int(ntp):
+    var over = tidp >= Int(ntp)
+    if over and tiled32 == 0:
         return
+    if over:
+        tidp = Int(ntp) - 1    # padding warp of the last block: takes part in the barriers only
     var nsp = Int(nsp32)
     var nsrc = Int(nsrc32)
     var n = Int(n32)
     var nother = Int(nother32)
     var nssp = Int(nssp32)
     var spp = tidp % nssp
-    if spp >= nsp * nsrc:
+    var act = spp < nsp * nsrc and not over
+    var tiled = tiled32 != 0
+    if not act and not tiled:
         return
     var L = tidp // nssp
+    if levfast32 > 0:
+        # launch order: the levels of one line position together, so that the warps writing one map cell
+        # (all levels and species) run at the same time; L keeps its meaning (j + nother * lev)
+        var nzl = Int(levfast32)
+        L = (L // nzl) + nother * (L % nzl)
     var tid = spp + nsp * nsrc * L
     var sp = spp % nsp
-    var src = spp // nsp
+    var src = min(spp // nsp, nsrc - 1)
     var j = L % nother
     var lev = L // nother
     var base = sp + nsp * src + j * Int(sj) + lev * Int(slev)
@@ -844,60 +1093,128 @@ def spec_kernel[T: DType = DType.float64, MODE: Int = 0](nt: Int64, ntp: Int64, 
 
     # get_linestuff_from_mm: low-mass cells to garbage; does the species need advection?
     var skip = True
-    for i in range(1, n + 1):
-        var m = im[unsafe_offset=ln.idx(i)]
-        if abs(m) < thrv:
-            garb += Float64(m)
-        else:
-            skip = False
-    if not ifloop:
-        if btl == BT_DIRICHLET and src == 0 and bspl[unsafe_offset=sp] >= 0:
-            skip = False
-        if btr == BT_DIRICHLET and src == 0 and bspr[unsafe_offset=sp] >= 0:
-            skip = False
-        # get_linestuff_from_boundaries (Dirichlet)
-        var wb = L * (n + 1)
-        var air_l = wind[unsafe_offset=wb] * abs_sec
-        var air_r = (-wind[unsafe_offset=wb + n]) * abs_sec
-        if air_l > 0.0 and btl == BT_DIRICHLET:
-            if sec > 0.0:
-                var it = Int(bspl[unsafe_offset=sp])
-                if it >= 0:
-                    var fm = bndl[unsafe_offset=it + Int(nbl) * L] * air_l
-                    if fm > 0.0:
-                        ln.b0 = Cell(fm, 0.0, 0.0, 0.0)
-                        in0 += Float64(fm)
-                    elif fm > -thrv:
-                        if src == 0:
-                            garb += Float64(fm)
+    var fmi = n + 1    # first cell (1..n) with an advectable mass (trislab_w's first-mass search)
+    if act:
+        var dmp = drop_mass()
+        var i = 1
+        while i <= n:
+            # PF cells read together (independent loads in flight), summed in order
+            comptime PF = 8
+            if i + PF - 1 <= n:
+                var v = SIMD[DType.float32, PF](0.0)
+                comptime for u in range(PF):
+                    v[u] = im[unsafe_offset=ln.idx(i + u)]
+                comptime for u in range(PF):
+                    var m = v[u]
+                    if abs(m) < thrv:
+                        garb += Float64(m)
                     else:
-                        set_flag(err, E_BND_NEG)
-            if Int(ione) == sp:
-                ln.b0 = Cell(air_l, 0.0, 0.0, 0.0)
-                in0 += Float64(air_l)
-        if air_r > 0.0 and btr == BT_DIRICHLET:
-            if sec > 0.0:
-                var it = Int(bspr[unsafe_offset=sp])
-                if it >= 0:
-                    var fm = bndr[unsafe_offset=it + Int(nbr) * L] * air_r
-                    if fm > 0.0:
-                        ln.bn = Cell(fm, 0.0, 0.0, 0.0)
-                        inm += Float64(fm)
-                    elif fm > -thrv:
-                        if src == 0:
-                            garb += Float64(fm)
-                    else:
-                        set_flag(err, E_BND_NEG)
-            if Int(ione) == sp:
-                ln.bn = Cell(air_r, 0.0, 0.0, 0.0)
-                inm += Float64(air_r)
+                        skip = False
+                        if fmi > n and not (abs(m) < dmp):
+                            fmi = i + u
+                i += PF
+            else:
+                var m = im[unsafe_offset=ln.idx(i)]
+                if abs(m) < thrv:
+                    garb += Float64(m)
+                else:
+                    skip = False
+                    if fmi > n and not (abs(m) < dmp):
+                        fmi = i
+                i += 1
+        if not ifloop:
+            if btl == BT_DIRICHLET and src == 0 and bspl[unsafe_offset=sp] >= 0:
+                skip = False
+            if btr == BT_DIRICHLET and src == 0 and bspr[unsafe_offset=sp] >= 0:
+                skip = False
+            # get_linestuff_from_boundaries (Dirichlet)
+            var wb = L * (n + 1)
+            var air_l = wind[unsafe_offset=wb] * abs_sec
+            var air_r = (-wind[unsafe_offset=wb + n]) * abs_sec
+            if air_l > 0.0 and btl == BT_DIRICHLET:
+                if sec > 0.0:
+                    var it = Int(bspl[unsafe_offset=sp])
+                    if it >= 0:
+                        var fm = bndl[unsafe_offset=it + Int(nbl) * L] * air_l
+                        if fm > 0.0:
+                            ln.b0 = Cell(fm, 0.0, 0.0, 0.0)
+                            in0 += Float64(fm)
+                        elif fm > -thrv:
+                            if src == 0:
+                                garb += Float64(fm)
+                        else:
+                            set_flag(err, E_BND_NEG)
+                if Int(ione) == sp:
+                    ln.b0 = Cell(air_l, 0.0, 0.0, 0.0)
+                    in0 += Float64(air_l)
+            if air_r > 0.0 and btr == BT_DIRICHLET:
+                if sec > 0.0:
+                    var it = Int(bspr[unsafe_offset=sp])
+                    if it >= 0:
+                        var fm = bndr[unsafe_offset=it + Int(nbr) * L] * air_r
+                        if fm > 0.0:
+                            ln.bn = Cell(fm, 0.0, 0.0, 0.0)
+                            inm += Float64(fm)
+                        elif fm > -thrv:
+                            if src == 0:
+                                garb += Float64(fm)
+                        else:
+                            set_flag(err, E_BND_NEG)
+                if Int(ione) == sp:
+                    ln.bn = Cell(air_r, 0.0, 0.0, 0.0)
+                    inm += Float64(air_r)
 
     comptime if MODE == 1:
         part[unsafe_offset=tid] = garb
         return
     comptime if MODE == 2:
         skip = True
-    if skip:
+    if tiled:
+        # does any lane of the warp advect? (then its species lanes walk the line together)
+        var wfl = stack_allocation[hwarps[T](), Int32, address_space=AddressSpace.SHARED]()
+        var wq = Int(thread_idx.x) // 32
+        if Int(thread_idx.x) % 32 == 0:
+            wfl[wq] = 0
+        syncwarp()
+        if act and not skip:
+            wfl[wq] = 1
+        syncwarp()
+        # (fast mode only: in the exact mode the zero-mass lanes' double arithmetic would cost more than the stores)
+        var walk = act and wfl[wq] != 0 and not ifloop and T == DType.float32
+        if act and skip and not walk:
+            for i in range(1, n + 1):
+                var k = ln.idx(i)
+                om[unsafe_offset=k] = 0.0
+                omy[unsafe_offset=k] = 0.0
+                oo1[unsafe_offset=k] = 0.0
+                oo2[unsafe_offset=k] = 0.0
+        trislab_w[T](ln, act and not skip, walk, fmi, xrf, xrt, L * (n + 1), ifloop, cmrelax, err, L, evk,
+                     rebind[Pointer[Scalar[T], MutAnyOrigin]](eva), rebind[Pointer[Scalar[T], MutAnyOrigin]](evb),
+                     rebind[Pointer[Scalar[T], MutAnyOrigin]](evc), rebind[Pointer[Scalar[T], MutAnyOrigin]](evd),
+                     rebind[Pointer[Scalar[T], MutAnyOrigin]](eve), evo)
+        if not act:
+            return
+        if not skip:
+            garb += ln.garb
+            if ln.bad == 1:
+                set_flag(err, E_NAN_MASS)
+            elif ln.bad == 2:
+                set_flag(err, E_CB)
+            for i in range(1, n + 1 if not ln.stream else 1):
+                var k = ln.idx(i)
+                var fm = om[unsafe_offset=k]
+                if abs(fm) <= thrv:
+                    garb += Float64(fm)
+                    om[unsafe_offset=k] = 0.0
+                    omy[unsafe_offset=k] = 0.0
+                    oo1[unsafe_offset=k] = 0.0
+                    oo2[unsafe_offset=k] = 0.0
+                elif not (abs(fm) > 0.0):
+                    set_flag(err, E_NAN_MASS)
+            if not ifloop:
+                out0 += Float64(ln.o0m)
+                outm += Float64(ln.onm)
+    elif skip:
         for i in range(1, n + 1):
             var k = ln.idx(i)
             om[unsafe_offset=k] = 0.0
@@ -1863,6 +2180,9 @@ struct State(Movable):
     var off: List[Int]
     var fast: Bool
     var verbose: Bool
+    var prof: DeviceBuffer[DType.int64]
+    var profon: Bool
+    var hwk: Int       # warps per block of the tiled spec_kernel (0: not yet known)
     var block: Int
 
     def __init__(out self, nsp: Int, nsrc: Int, nz: Int, nx: Int, ny: Int, nbmax: Int) raises:
@@ -1935,6 +2255,9 @@ struct State(Movable):
         self.verbose = getenv("SADV_VERBOSE") == "1"
         self.fast = getenv("SILAM_GPU_FAST") == "1"
         var b = getenv("HADV_BLOCK")
+        self.prof = self.ctx.enqueue_create_buffer[DType.int64](16 + 2 * 65536)
+        self.profon = getenv("HADV_PROF") == "1"
+        self.hwk = 0
         self.block = Int(b) if b != "" else BLOCK
 
     def map(self, set: Int, a: Int) raises -> DeviceBuffer[DType.float32]:
@@ -2183,6 +2506,23 @@ def run_dir(mut s: State, dirn: Int, sec: Float32, ifmom: Bool, haveneg: Bool, c
     if nss >= 24 and getenv("HADV_PAD") != "0":
         nssp = ((nss + 31) // 32) * 32
     var ntp = nssp * nl
+    var levfast = nz if getenv("HADV_ORDER") != "0" else 0
+    # tiled kernel: lines aligned to warps, blocks of hwarps warps
+    var tiled = 1 if (nssp % 32 == 0 and getenv("HADV_TILE") != "0") else 0
+    if tiled == 1 and s.hwk == 0:
+        # warps per block: hwarps, fewer if the kernel's registers do not allow (the driver's limit)
+        var maxthr: Int
+        var wmax: Int
+        if s.fast:
+            maxthr = Int(c.compile_function[spec_kernel[DType.float32]]().get_attribute(Attribute.MAX_THREADS_PER_BLOCK))
+            wmax = hwarps[DType.float32]()
+        else:
+            maxthr = Int(c.compile_function[spec_kernel[DType.float64]]().get_attribute(Attribute.MAX_THREADS_PER_BLOCK))
+            wmax = hwarps[DType.float64]()
+        s.hwk = max(1, min(wmax, maxthr // 32))
+        if s.verbose:
+            print("  spec_kernel max threads per block", maxthr, "warps per block", s.hwk)
+    var hblk = 32 * s.hwk if tiled == 1 else s.block
     var src = s.cur
     var dst = 1 - s.cur
     var maps = rebind[GP](s.maps.unsafe_ptr())
@@ -2190,7 +2530,7 @@ def run_dir(mut s: State, dirn: Int, sec: Float32, ifmom: Bool, haveneg: Bool, c
     if getenv("HADV_BENCH") == "1":
         var tb1 = perf_counter_ns()
         c.enqueue_function[spec_kernel[DType.float32, 1]](
-            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int64(sj), Int64(nss), Int64(cs),
+            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int32(levfast), Int32(tiled), Int64(sj), Int64(nss), Int64(cs),
             maps.unsafe_offset((4 * src) * nm), maps.unsafe_offset((4 * src + a_my) * nm), maps.unsafe_offset((4 * src + a_o1) * nm),
             maps.unsafe_offset((4 * src + 3) * nm),
             maps.unsafe_offset((4 * dst) * nm), maps.unsafe_offset((4 * dst + a_my) * nm), maps.unsafe_offset((4 * dst + a_o1) * nm),
@@ -2200,12 +2540,12 @@ def run_dir(mut s: State, dirn: Int, sec: Float32, ifmom: Bool, haveneg: Bool, c
             Int32(1 if haveneg else 0), cmrelax, Int32(1 if ifloop else 0), rebind[DP](s.part.unsafe_ptr()),
             rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
             rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
-            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), grid_dim=(ntp + s.block - 1) // s.block, block_dim=s.block)
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), rebind[Pointer[Int64, MutAnyOrigin]](s.prof.unsafe_ptr()), Int32(1 if s.profon else 0), grid_dim=(ntp + hblk - 1) // hblk, block_dim=hblk)
         c.synchronize()
         print("  hbench dir", dirn, "prepass ms", Float64(perf_counter_ns() - tb1) / 1.0e6)
         var tb2 = perf_counter_ns()
         c.enqueue_function[spec_kernel[DType.float32, 2]](
-            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int64(sj), Int64(nss), Int64(cs),
+            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int32(levfast), Int32(tiled), Int64(sj), Int64(nss), Int64(cs),
             maps.unsafe_offset((4 * src) * nm), maps.unsafe_offset((4 * src + a_my) * nm), maps.unsafe_offset((4 * src + a_o1) * nm),
             maps.unsafe_offset((4 * src + 3) * nm),
             maps.unsafe_offset((4 * dst) * nm), maps.unsafe_offset((4 * dst + a_my) * nm), maps.unsafe_offset((4 * dst + a_o1) * nm),
@@ -2215,12 +2555,12 @@ def run_dir(mut s: State, dirn: Int, sec: Float32, ifmom: Bool, haveneg: Bool, c
             Int32(1 if haveneg else 0), cmrelax, Int32(1 if ifloop else 0), rebind[DP](s.part.unsafe_ptr()),
             rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
             rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
-            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), grid_dim=(ntp + s.block - 1) // s.block, block_dim=s.block)
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), rebind[Pointer[Int64, MutAnyOrigin]](s.prof.unsafe_ptr()), Int32(1 if s.profon else 0), grid_dim=(ntp + hblk - 1) // hblk, block_dim=hblk)
         c.synchronize()
         print("  hbench dir", dirn, "prepass+zero_write ms", Float64(perf_counter_ns() - tb2) / 1.0e6)
         var tb0 = perf_counter_ns()
         c.enqueue_function[spec_kernel[DType.float32, 0]](
-            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int64(sj), Int64(nss), Int64(cs),
+            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int32(levfast), Int32(tiled), Int64(sj), Int64(nss), Int64(cs),
             maps.unsafe_offset((4 * src) * nm), maps.unsafe_offset((4 * src + a_my) * nm), maps.unsafe_offset((4 * src + a_o1) * nm),
             maps.unsafe_offset((4 * src + 3) * nm),
             maps.unsafe_offset((4 * dst) * nm), maps.unsafe_offset((4 * dst + a_my) * nm), maps.unsafe_offset((4 * dst + a_o1) * nm),
@@ -2230,12 +2570,17 @@ def run_dir(mut s: State, dirn: Int, sec: Float32, ifmom: Bool, haveneg: Bool, c
             Int32(1 if haveneg else 0), cmrelax, Int32(1 if ifloop else 0), rebind[DP](s.part.unsafe_ptr()),
             rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
             rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
-            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), grid_dim=(ntp + s.block - 1) // s.block, block_dim=s.block)
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), rebind[Pointer[Int64, MutAnyOrigin]](s.prof.unsafe_ptr()), Int32(1 if s.profon else 0), grid_dim=(ntp + hblk - 1) // hblk, block_dim=hblk)
         c.synchronize()
         print("  hbench dir", dirn, "full ms", Float64(perf_counter_ns() - tb0) / 1.0e6)
+    var tpk = perf_counter_ns()
+    if s.profon:
+        s.prof.enqueue_fill(0)
+        c.synchronize()
+        tpk = perf_counter_ns()
     if s.fast:
         c.enqueue_function[spec_kernel[DType.float32]](
-            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int64(sj), Int64(nss), Int64(cs),
+            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int32(levfast), Int32(tiled), Int64(sj), Int64(nss), Int64(cs),
             maps.unsafe_offset((4 * src) * nm), maps.unsafe_offset((4 * src + a_my) * nm), maps.unsafe_offset((4 * src + a_o1) * nm),
             maps.unsafe_offset((4 * src + 3) * nm),
             maps.unsafe_offset((4 * dst) * nm), maps.unsafe_offset((4 * dst + a_my) * nm), maps.unsafe_offset((4 * dst + a_o1) * nm),
@@ -2245,10 +2590,10 @@ def run_dir(mut s: State, dirn: Int, sec: Float32, ifmom: Bool, haveneg: Bool, c
             Int32(1 if haveneg else 0), cmrelax, Int32(1 if ifloop else 0), rebind[DP](s.part.unsafe_ptr()),
             rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
             rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
-            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), grid_dim=(ntp + s.block - 1) // s.block, block_dim=s.block)
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), rebind[Pointer[Int64, MutAnyOrigin]](s.prof.unsafe_ptr()), Int32(1 if s.profon else 0), grid_dim=(ntp + hblk - 1) // hblk, block_dim=hblk)
     else:
         c.enqueue_function[spec_kernel[DType.float64]](
-            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int64(sj), Int64(nss), Int64(cs),
+            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int32(levfast), Int32(tiled), Int64(sj), Int64(nss), Int64(cs),
             maps.unsafe_offset((4 * src) * nm), maps.unsafe_offset((4 * src + a_my) * nm), maps.unsafe_offset((4 * src + a_o1) * nm),
             maps.unsafe_offset((4 * src + 3) * nm),
             maps.unsafe_offset((4 * dst) * nm), maps.unsafe_offset((4 * dst + a_my) * nm), maps.unsafe_offset((4 * dst + a_o1) * nm),
@@ -2258,7 +2603,10 @@ def run_dir(mut s: State, dirn: Int, sec: Float32, ifmom: Bool, haveneg: Bool, c
             Int32(1 if haveneg else 0), cmrelax, Int32(1 if ifloop else 0), rebind[DP](s.part.unsafe_ptr()),
             rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
             rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
-            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), grid_dim=(ntp + s.block - 1) // s.block, block_dim=s.block)
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), rebind[Pointer[Int64, MutAnyOrigin]](s.prof.unsafe_ptr()), Int32(1 if s.profon else 0), grid_dim=(ntp + hblk - 1) // hblk, block_dim=hblk)
+    if s.profon:
+        c.synchronize()
+        print("  hprof dir", dirn, "spec_kernel ms", Float64(perf_counter_ns() - tpk) / 1.0e6, "warps per block", s.hwk)
     if s.verbose:
         c.synchronize()
         print("  dir", dirn, "spec_kernel ms", Float64(perf_counter_ns() - tl0) / 1.0e6)
