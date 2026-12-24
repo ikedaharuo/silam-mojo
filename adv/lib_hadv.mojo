@@ -23,6 +23,7 @@ from chem.lib_cbm5_soa import (cb5_nvar, cb5_nphoto, cb5_create, cb5_set_params,
                                cb5_kernel, hist_kernel, scan_kernel, scatter_kernel, gsum_kernel,
                                RBLOCK as CB5_RBLOCK)
 from adv.chemcol import pass1_kernel, pass2_kernel, ocd_kernel, NERRC
+from adv.vdep import vdcol_kernel, vdsp_kernel, NVDI, NVDS, NVC
 
 comptime GP = Pointer[Float32, MutAnyOrigin]
 comptime DP = Pointer[Float64, MutAnyOrigin]
@@ -69,6 +70,31 @@ def f32lit(x: Float64) -> Float64:
 
 
 @always_inline
+def flit[T: DType](x: Float64) -> Scalar[T]:
+    """F32lit in the exact (double) mode, the plain value in the fast (float) mode."""
+    comptime if T == DType.float64:
+        return rebind[Scalar[T]](f32lit(x))
+    else:
+        return Scalar[T](x)
+
+
+@always_inline
+def fexp[T: DType](x: Scalar[T], tab: XP) -> Scalar[T]:
+    comptime if T == DType.float64:
+        return rebind[Scalar[T]](exp_glibc(rebind[Float64](x), tab))
+    else:
+        return rebind[Scalar[T]](exp(rebind[Float32](x)))
+
+
+@always_inline
+def flog[T: DType](x: Scalar[T], tab: XP) -> Scalar[T]:
+    comptime if T == DType.float64:
+        return rebind[Scalar[T]](log_glibc(rebind[Float64](x), tab))
+    else:
+        return rebind[Scalar[T]](log(rebind[Float32](x)))
+
+
+@always_inline
 def div_rn(a: Float64, b: Float64, rb: Float64) -> Float64:
     """Correctly rounded a / b from rb = RN(1/b) (Markstein: one product and two fused corrections)."""
     var q = a * rb
@@ -77,6 +103,22 @@ def div_rn(a: Float64, b: Float64, rb: Float64) -> Float64:
 
 
 comptime RTHIRD: Float64 = 1.0 / 3.0
+
+
+@always_inline
+def fdiv[T: DType](a: Scalar[T], b: Scalar[T], rb: Scalar[T]) -> Scalar[T]:
+    """Div_rn in the exact mode, a plain division in the fast mode."""
+    comptime if T == DType.float64:
+        return rebind[Scalar[T]](div_rn(rebind[Float64](a), rebind[Float64](b), rebind[Float64](rb)))
+    else:
+        return a / b
+
+
+@always_inline
+def set_flag(err: IP, k: Int):
+    """Raise error flag k (read first: no store storm on one address)."""
+    if err[unsafe_offset=k] == 0:
+        err[unsafe_offset=k] = 1
 
 
 @always_inline
@@ -94,10 +136,11 @@ def uline(wind: GP, wb: Int, i: Int, n: Int, ifloop: Bool, avg: Float32) -> Floa
 
 
 @always_inline
-def cb_fwd(wind: GP, wb: Int, n: Int, ifloop: Bool, avg: Float32, fac: Float32, xrb: DP, xout: DP,
+def cb_fwd[T: DType = DType.float64](wind: GP, wb: Int, n: Int, ifloop: Bool, avg: Float32, fac: Float32, xrb: Pointer[Scalar[T], MutAnyOrigin], xout: Pointer[Scalar[T], MutAnyOrigin],
            ptime: GP, xb: Int, abs_sec: Float32, tab: XP) -> Int:
     """advect_cellboundaries_fwd with u_right = u * fac * 0.5. xrb, xout, ptime are line slices at xb."""
-    var nan = Float64(0.0) / Float64(0.0)
+    comptime FT = Scalar[T]
+    var nan = FT(0.0) / FT(0.0)
     for i in range(n + 1):
         xout[unsafe_offset=xb + i] = nan
         ptime[unsafe_offset=xb + i] = Float32(2.0) * abs_sec
@@ -107,11 +150,11 @@ def cb_fwd(wind: GP, wb: Int, n: Int, ifloop: Bool, avg: Float32, fac: Float32, 
         ilast = n - 1
     var nerr = 0
     for ix in range(ifirst, ilast + 1):
-        var t = Float64(abs_sec)
+        var t = FT(abs_sec)
         var curix = ix
         var u_ix = (uline(wind, wb, ix, n, ifloop, avg) * fac) * Float32(0.5)
         var dir = -1 if neg_sign(u_ix) else 1
-        var curpos: Float64 = 0.0
+        var curpos: FT = 0.0
         var guard = 0
         while True:
             guard += 1
@@ -125,7 +168,7 @@ def cb_fwd(wind: GP, wb: Int, n: Int, ifloop: Bool, avg: Float32, fac: Float32, 
                     nextix = n - 1
                 else:
                     var u0 = (uline(wind, wb, 0, n, ifloop, avg) * fac) * Float32(0.5)
-                    xout[unsafe_offset=xb + ix] = Float64(u0) * t
+                    xout[unsafe_offset=xb + ix] = FT(u0) * t
                     break
             if nextix > n:
                 if ifloop:
@@ -133,38 +176,38 @@ def cb_fwd(wind: GP, wb: Int, n: Int, ifloop: Bool, avg: Float32, fac: Float32, 
                     nextix = 1
                 else:
                     var un = (uline(wind, wb, n, n, ifloop, avg) * fac) * Float32(0.5)
-                    xout[unsafe_offset=xb + ix] = xrb[unsafe_offset=xb + n] + Float64(un) * t
+                    xout[unsafe_offset=xb + ix] = xrb[unsafe_offset=xb + n] + FT(un) * t
                     break
             var dx = xrb[unsafe_offset=xb + nextix] - xrb[unsafe_offset=xb + curix]
             var pt = ptime[unsafe_offset=xb + curix]
-            if Float64(pt) < t:
-                t = t - Float64(pt)
+            if FT(pt) < t:
+                t = t - FT(pt)
                 curpos = curpos + dx
                 curix = nextix
                 continue
             var ucur = (uline(wind, wb, curix, n, ifloop, avg) * fac) * Float32(0.5)
             var unext = (uline(wind, wb, nextix, n, ifloop, avg) * fac) * Float32(0.5)
-            var alpha = Float64(unext - ucur) / dx
+            var alpha = FT(unext - ucur) / dx
             var alphat = alpha * t
-            var incr: Float64
+            var incr: FT
             if abs(alphat) > 0.05:
-                incr = (Float64(ucur) * (exp_glibc(alphat, tab) - 1.0)) / alpha
+                incr = (FT(ucur) * (fexp[T](alphat, tab) - 1.0)) / alpha
             else:
-                incr = (Float64(ucur) * t) * (0.999999993201951 + alphat * (0.499999996857818 +
+                incr = (FT(ucur) * t) * (0.999999993201951 + alphat * (0.499999996857818 +
                         alphat * (0.166688704367924 + alphat * (0.0416714248986641))))
-            if abs(incr - dx) < f32lit(1.0e-8) * abs(dx):
+            if abs(incr - dx) < flit[T](1.0e-8) * abs(dx):
                 xout[unsafe_offset=xb + ix] = (xrb[unsafe_offset=xb + ix] + curpos) + dx
                 break
             if abs(incr) > abs(dx):
-                alphat = (alpha * dx) / Float64(ucur)
-                var ptn: Float64
+                alphat = (alpha * dx) / FT(ucur)
+                var ptn: FT
                 if abs(alphat) > 0.03:
-                    ptn = log_glibc(1.0 + alphat, tab) / alpha
+                    ptn = flog[T](1.0 + alphat, tab) / alpha
                 else:
-                    ptn = (dx / Float64(ucur)) * (0.999999978838442 + alphat * (-0.499999951034358 +
+                    ptn = (dx / FT(ucur)) * (0.999999978838442 + alphat * (-0.499999951034358 +
                            alphat * (0.333523853000079 + alphat * (-0.250205777021259))))
                 ptime[unsafe_offset=xb + curix] = Float32(ptn)
-                t = t - Float64(Float32(ptn))
+                t = t - FT(Float32(ptn))
                 curpos = curpos + dx
                 curix = nextix
             else:
@@ -176,20 +219,20 @@ def cb_fwd(wind: GP, wb: Int, n: Int, ifloop: Bool, avg: Float32, fac: Float32, 
 
 
 @always_inline
-def emit(evk: IP, eva: DP, evb: DP, evc: DP, evd: DP, eve: DP, eb: Int, mut ne: Int, cap: Int, kind: Int,
+def emit[T: DType](evk: IP, eva: Pointer[Scalar[T], MutAnyOrigin], evb: Pointer[Scalar[T], MutAnyOrigin], evc: Pointer[Scalar[T], MutAnyOrigin], evd: Pointer[Scalar[T], MutAnyOrigin], eve: Pointer[Scalar[T], MutAnyOrigin], eb: Int, mut ne: Int, cap: Int, kind: Int,
          ixto: Int, a: Float64, b: Float64, c: Float64, d: Float64):
     if ne < cap:
-        eve[unsafe_offset=eb + ne] = 1.0 / d
+        eve[unsafe_offset=eb + ne] = Scalar[T](1.0 / d)
         evk[unsafe_offset=eb + ne] = Int32(ixto * 4 + kind)
-        eva[unsafe_offset=eb + ne] = a
-        evb[unsafe_offset=eb + ne] = b
-        evc[unsafe_offset=eb + ne] = c
-        evd[unsafe_offset=eb + ne] = d
+        eva[unsafe_offset=eb + ne] = Scalar[T](a)
+        evb[unsafe_offset=eb + ne] = Scalar[T](b)
+        evc[unsafe_offset=eb + ne] = Scalar[T](c)
+        evd[unsafe_offset=eb + ne] = Scalar[T](d)
     ne += 1
 
 
-def make_events(L: Int, n: Int, ifloop: Bool, xr: DP, xra: DP, xb: Int, evk: IP, eva: DP, evb: DP, evc: DP,
-                evd: DP, eve: DP, evo: IP) -> Bool:
+def make_events[T: DType](L: Int, n: Int, ifloop: Bool, xr: DP, xra: DP, xb: Int, evk: IP, eva: Pointer[Scalar[T], MutAnyOrigin], evb: Pointer[Scalar[T], MutAnyOrigin],
+                evc: Pointer[Scalar[T], MutAnyOrigin], evd: Pointer[Scalar[T], MutAnyOrigin], eve: Pointer[Scalar[T], MutAnyOrigin], evo: IP) -> Bool:
     """The slab geometry of advect_mass_trislab's main loop for every source cell of the line (species-independent:
     where each slab goes and the fractions SS1, BL offsets, dx). Returns False on event overflow."""
     var cap = EV_CAP * n + 8
@@ -218,7 +261,7 @@ def make_events(L: Int, n: Int, ifloop: Bool, xr: DP, xra: DP, xb: Int, evk: IP,
                 ixto = 1
             else:
                 ixto = n + 1
-                emit(evk, eva, evb, evc, evd, eve, eb, ne, cap, EV_OUT, n + 1, 0.0, 0.0, 0.0, 0.0)
+                emit[T](evk, eva, evb, evc, evd, eve, eb, ne, cap, EV_OUT, n + 1, 0.0, 0.0, 0.0, 0.0)
                 continue
         var bl_tmp = bl_abs + loopx
         while ixto <= n:
@@ -231,7 +274,7 @@ def make_events(L: Int, n: Int, ifloop: Bool, xr: DP, xra: DP, xb: Int, evk: IP,
             if ixto >= 1 and ixto <= n:
                 geo = (br_abs + bl_abs) - (xr[unsafe_offset=xb + ixto] + xr[unsafe_offset=xb + ixto - 1])
                 dxt = xr[unsafe_offset=xb + ixto] - xr[unsafe_offset=xb + ixto - 1]
-            emit(evk, eva, evb, evc, evd, eve, eb, ne, cap, EV_THIN, ixto, geo, 0.0 if ss >= 0.0 else 1.0, 0.0, dxt)
+            emit[T](evk, eva, evb, evc, evd, eve, eb, ne, cap, EV_THIN, ixto, geo, 0.0 if ss >= 0.0 else 1.0, 0.0, dxt)
             continue
         # gfortran's unit-stride version of this loop multiplies by 1/SS (the last piece divides)
         var rss = 1.0 / ss
@@ -243,7 +286,7 @@ def make_events(L: Int, n: Int, ifloop: Bool, xr: DP, xra: DP, xb: Int, evk: IP,
             if ixto > 0:
                 fo = (bl_tmp - 0.5 * (xr[unsafe_offset=xb + ixto] + xr[unsafe_offset=xb + ixto - 1])) * rss
                 dxt = xr[unsafe_offset=xb + ixto] - xr[unsafe_offset=xb + ixto - 1]
-            emit(evk, eva, evb, evc, evd, eve, eb, ne, cap, EV_LOOP, ixto, ss1, fo, br_tmp - bl_tmp, dxt)
+            emit[T](evk, eva, evb, evc, evd, eve, eb, ne, cap, EV_LOOP, ixto, ss1, fo, br_tmp - bl_tmp, dxt)
             bl_tmp = xr[unsafe_offset=xb + ixto]
             ixto += 1
             if ixto > n:
@@ -261,12 +304,12 @@ def make_events(L: Int, n: Int, ifloop: Bool, xr: DP, xra: DP, xb: Int, evk: IP,
         if ixto <= n and ixto > 0:
             fo = (bl_tmp - 0.5 * (xr[unsafe_offset=xb + ixto] + xr[unsafe_offset=xb + ixto - 1])) / ss
             dxt = xr[unsafe_offset=xb + ixto] - xr[unsafe_offset=xb + ixto - 1]
-        emit(evk, eva, evb, evc, evd, eve, eb, ne, cap, EV_LEFT, ixto, ss1, fo, ss, dxt)
+        emit[T](evk, eva, evb, evc, evd, eve, eb, ne, cap, EV_LEFT, ixto, ss1, fo, ss, dxt)
     evo[unsafe_offset=ob + n + 1] = Int32(ne)
     return ne <= cap
 
 
-def line_kernel(nl: Int32, n32: Int32, wind: GP, cmass: GP, xrb: DP, xrf: DP, xrt: DP, ptime: GP,
+def line_kernel[T: DType = DType.float64](nl: Int32, n32: Int32, wind: GP, cmass: GP, xrb: DP, xrf: DP, xrt: DP, ptime: GP,
                 abs_sec: Float32, sec: Float32, fwfac: Float32, ifloop32: Int32, lmax: GP, lsum: DP, err: IP,
                 evk: IP, eva: DP, evb: DP, evc: DP, evd: DP, eve: DP, evo: IP, tab: XP):
     """advect_cellboundaries for every line: xrf = lineParams (from), xrt = lineParamsAdvected (to)."""
@@ -299,9 +342,10 @@ def line_kernel(nl: Int32, n32: Int32, wind: GP, cmass: GP, xrb: DP, xrf: DP, xr
         for i in range(n + 1):
             xrf[unsafe_offset=wb + i] = xrb[unsafe_offset=wb + i]
     if nerr > 0:
-        err[unsafe_offset=E_CB] = 1
-    if not make_events(L, n, ifloop, xrf, xrt, wb, evk, eva, evb, evc, evd, eve, evo):
-        err[unsafe_offset=E_CB] = 1
+        set_flag(err, E_CB)
+    if not make_events[T](L, n, ifloop, xrf, xrt, wb, evk, rebind[Pointer[Scalar[T], MutAnyOrigin]](eva), rebind[Pointer[Scalar[T], MutAnyOrigin]](evb),
+                          rebind[Pointer[Scalar[T], MutAnyOrigin]](evc), rebind[Pointer[Scalar[T], MutAnyOrigin]](evd), rebind[Pointer[Scalar[T], MutAnyOrigin]](eve), evo):
+        set_flag(err, E_CB)
     # Courant statistics (diagnostics only)
     var cmx: Float32 = 0.0
     var csm: Float64 = 0.0
@@ -462,6 +506,39 @@ struct Line(TrivialRegisterPassable):
         return m
 
     @always_inline
+    def load_raw(self, i: Int) -> Cell:
+        """The four input values of cell i (1..n), read together (issued ahead of their use)."""
+        var k = self.idx(i)
+        return Cell(self.im[unsafe_offset=k], self.imy[unsafe_offset=k], self.io1[unsafe_offset=k],
+                    self.io2[unsafe_offset=k])
+
+    @always_inline
+    def fix(self, r: Cell, err: IP) -> Cell:
+        """Load's processing of raw cell values."""
+        var m = r.m
+        if abs(m) < self.thr:
+            return Cell(0.0, 0.0, 0.0, 0.0)
+        var c = r.cm
+        var a = r.p1
+        var b = r.p2
+        if self.ifmom:
+            c = c / m
+        else:
+            a = a * m
+            b = b * m
+        var ft = abs(c)
+        if not (ft < 0.5):
+            if self.haveneg:
+                c = 0.0
+            else:
+                set_flag(err, E_CM_FIXED)
+                if ft < Float32(0.500001):
+                    c = c * Float32(0.9999)
+                else:
+                    set_flag(err, E_CM_BAD)
+        return Cell(m, c, a, b)
+
+    @always_inline
     def load(self, i: Int, err: IP) -> Cell:
         """get_linestuff_from_mm for one cell: mass, centre of mass along the axis, the two other moments."""
         if i == 0:
@@ -485,16 +562,16 @@ struct Line(TrivialRegisterPassable):
             if self.haveneg:
                 c = 0.0
             else:
-                err[unsafe_offset=E_CM_FIXED] = 1
+                set_flag(err, E_CM_FIXED)
                 if ft < Float32(0.500001):
                     c = c * Float32(0.9999)
                 else:
-                    err[unsafe_offset=E_CM_BAD] = 1
+                    set_flag(err, E_CM_BAD)
         return Cell(m, c, a, b)
 
     # passengersOut(0:2, i) = value   (assignment from a double expression)
     @always_inline
-    def pset(mut self, i: Int, m: Float64, p1: Float64, p2: Float64):
+    def pset[T: DType, //](mut self, i: Int, m: Scalar[T], p1: Scalar[T], p2: Scalar[T]):
         if i == 0:
             self.o0m = Float32(m)
             self.o0p1 = Float32(p1)
@@ -516,25 +593,25 @@ struct Line(TrivialRegisterPassable):
 
     # passengersOut(0:2, i) = passengersOut(0:2, i) + double expression
     @always_inline
-    def padd(mut self, i: Int, m: Float64, p1: Float64, p2: Float64):
+    def padd[T: DType, //](mut self, i: Int, m: Scalar[T], p1: Scalar[T], p2: Scalar[T]):
         if i == 0:
-            self.o0m = Float32(Float64(self.o0m) + m)
-            self.o0p1 = Float32(Float64(self.o0p1) + p1)
-            self.o0p2 = Float32(Float64(self.o0p2) + p2)
+            self.o0m = Float32(Scalar[T](self.o0m) + m)
+            self.o0p1 = Float32(Scalar[T](self.o0p1) + p1)
+            self.o0p2 = Float32(Scalar[T](self.o0p2) + p2)
         elif i == self.n + 1:
-            self.onm = Float32(Float64(self.onm) + m)
-            self.onp1 = Float32(Float64(self.onp1) + p1)
-            self.onp2 = Float32(Float64(self.onp2) + p2)
+            self.onm = Float32(Scalar[T](self.onm) + m)
+            self.onp1 = Float32(Scalar[T](self.onp1) + p1)
+            self.onp2 = Float32(Scalar[T](self.onp2) + p2)
         elif self.stream:
             self.goto(i)
-            self.am = Float32(Float64(self.am) + m)
-            self.ap1 = Float32(Float64(self.ap1) + p1)
-            self.ap2 = Float32(Float64(self.ap2) + p2)
+            self.am = Float32(Scalar[T](self.am) + m)
+            self.ap1 = Float32(Scalar[T](self.ap1) + p1)
+            self.ap2 = Float32(Scalar[T](self.ap2) + p2)
         else:
             var k = self.idx(i)
-            self.om[unsafe_offset=k] = Float32(Float64(self.om[unsafe_offset=k]) + m)
-            self.oo1[unsafe_offset=k] = Float32(Float64(self.oo1[unsafe_offset=k]) + p1)
-            self.oo2[unsafe_offset=k] = Float32(Float64(self.oo2[unsafe_offset=k]) + p2)
+            self.om[unsafe_offset=k] = Float32(Scalar[T](self.om[unsafe_offset=k]) + m)
+            self.oo1[unsafe_offset=k] = Float32(Scalar[T](self.oo1[unsafe_offset=k]) + p1)
+            self.oo2[unsafe_offset=k] = Float32(Scalar[T](self.oo2[unsafe_offset=k]) + p2)
 
     # passengersOut(0:2, i) = passengersOut(0:2, i) + passengersIn(0:2, ix)   (single precision)
     @always_inline
@@ -570,17 +647,17 @@ struct Line(TrivialRegisterPassable):
 
     # momOut(i) = momOut(i) + double expression; momOut(i) = value  (i in 1..n only)
     @always_inline
-    def madd(mut self, i: Int, v: Float64):
+    def madd[T: DType, //](mut self, i: Int, v: Scalar[T]):
         if i >= 1 and i <= self.n:
             if self.stream:
                 self.goto(i)
-                self.amo = Float32(Float64(self.amo) + v)
+                self.amo = Float32(Scalar[T](self.amo) + v)
                 return
             var k = self.idx(i)
-            self.omy[unsafe_offset=k] = Float32(Float64(self.omy[unsafe_offset=k]) + v)
+            self.omy[unsafe_offset=k] = Float32(Scalar[T](self.omy[unsafe_offset=k]) + v)
 
     @always_inline
-    def mset(mut self, i: Int, v: Float64):
+    def mset[T: DType, //](mut self, i: Int, v: Scalar[T]):
         if i >= 1 and i <= self.n:
             if self.stream:
                 self.goto(i)
@@ -590,12 +667,13 @@ struct Line(TrivialRegisterPassable):
 
 
 @always_inline
-def trislab(mut ln: Line, xr: DP, xra: DP, xb: Int, ifloop: Bool, cmrelax: Float32, err: IP, L: Int,
-            evk: IP, eva: DP, evb: DP, evc: DP, evd: DP, eve: DP, evo: IP):
+def trislab[T: DType](mut ln: Line, xr: DP, xra: DP, xb: Int, ifloop: Bool, cmrelax: Float32, err: IP, L: Int,
+            evk: IP, eva: Pointer[Scalar[T], MutAnyOrigin], evb: Pointer[Scalar[T], MutAnyOrigin], evc: Pointer[Scalar[T], MutAnyOrigin], evd: Pointer[Scalar[T], MutAnyOrigin], eve: Pointer[Scalar[T], MutAnyOrigin], evo: IP):
     """advect_mass_trislab with ifCMout = .false., nPass = 2 (the two cross moments), iCellStart = 0,
     iCellEnd = n+1 (equivalent to SILAM's line-wide values: empty boundary cells are skipped anyway)."""
+    comptime FT = Scalar[T]
     var n = ln.n
-    var fzc_max: Float64 = 1.0 / 6.0
+    var fzc_max: FT = 1.0 / 6.0
     var dm = drop_mass()
     # zero the output line
     ln.stream = not ifloop
@@ -624,38 +702,44 @@ def trislab(mut ln: Line, xr: DP, xra: DP, xb: Int, ifloop: Bool, cmrelax: Float
     var ixto = 0
     if ix == 0:
         var c0 = ln.b0
-        var ss = xra[unsafe_offset=xb + 0] - xr[unsafe_offset=xb + 0]
+        var ss = FT(xra[unsafe_offset=xb + 0]) - FT(xr[unsafe_offset=xb + 0])
         ixto = 1
-        while ixto <= n and ss > xr[unsafe_offset=xb + ixto] - xr[unsafe_offset=xb + 0]:
-            var dxt = xr[unsafe_offset=xb + ixto] - xr[unsafe_offset=xb + ixto - 1]
+        while ixto <= n and ss > FT(xr[unsafe_offset=xb + ixto]) - FT(xr[unsafe_offset=xb + 0]):
+            var dxt = FT(xr[unsafe_offset=xb + ixto]) - FT(xr[unsafe_offset=xb + ixto - 1])
             var f = dxt / ss
-            ln.pset(ixto, f * Float64(c0.m), f * Float64(c0.p1), f * Float64(c0.p2))
+            ln.pset(ixto, f * FT(c0.m), f * FT(c0.p1), f * FT(c0.p2))
             ixto += 1
-        var ft = xra[unsafe_offset=xb + 0] - xr[unsafe_offset=xb + ixto - 1]
+        var ft = FT(xra[unsafe_offset=xb + 0]) - FT(xr[unsafe_offset=xb + ixto - 1])
         var f = ft / ss
-        ln.pset(ixto, f * Float64(c0.m), f * Float64(c0.p1), f * Float64(c0.p2))
-        var dxt = xr[unsafe_offset=xb + ixto] - xr[unsafe_offset=xb + ixto - 1]
-        ln.mset(ixto, (f32lit(-0.5) * (1.0 - ft / dxt)) * Float64(ln.pmass(ixto)))
+        ln.pset(ixto, f * FT(c0.m), f * FT(c0.p1), f * FT(c0.p2))
+        var dxt = FT(xr[unsafe_offset=xb + ixto]) - FT(xr[unsafe_offset=xb + ixto - 1])
+        ln.mset(ixto, (flit[T](-0.5) * (1.0 - ft / dxt)) * FT(ln.pmass(ixto)))
         ix = 1
 
     # main distribution loop: the species-independent geometry comes from make_events
     var ilast = min(iend, n)
     var ob = L * (n + 2)
+    var raw = Cell(0.0, 0.0, 0.0, 0.0)
+    if ix <= ilast:
+        raw = ln.load_raw(ix)
     while ix <= ilast:
-        var c = ln.load(ix, err)
+        var cur = raw
+        if ix + 1 <= ilast:
+            raw = ln.load_raw(ix + 1)      # prefetch the next cell
+        var c = ln.fix(cur, err)
         if c.m == 0.0:
             ix += 1
             continue
-        var fzc = Float64(c.cm * cmrelax)
+        var fzc = FT(c.cm * cmrelax)
         if abs(fzc) >= 0.5:
-            err[unsafe_offset=E_ZC_MSG] = 1
+            set_flag(err, E_ZC_MSG)
             if ln.haveneg:
                 fzc = 0.0
             else:
                 if abs(fzc) < 0.5001:
-                    fzc = f32lit(0.999) * fzc
+                    fzc = flit[T](0.999) * fzc
                 else:
-                    err[unsafe_offset=E_ZC_BAD] = 1
+                    set_flag(err, E_ZC_BAD)
                     if ln.stream:
                         ln.finish()
                     return
@@ -673,25 +757,25 @@ def trislab(mut ln: Line, xr: DP, xra: DP, xb: Int, ifloop: Bool, cmrelax: Float
                 ln.padd32(n + 1, c)
             elif kind == EV_THIN:
                 if evb[unsafe_offset=eb + e] != 0.0:
-                    err[unsafe_offset=E_SLAB_NEG] = 1
+                    set_flag(err, E_SLAB_NEG)
                 ln.padd32(ixto, c)
                 if ixto >= 1 and ixto <= n:
-                    ln.madd(ixto, (Float64(c.m * Float32(0.5)) * eva[unsafe_offset=eb + e]) / evd[unsafe_offset=eb + e])
+                    ln.madd(ixto, (FT(c.m * Float32(0.5)) * eva[unsafe_offset=eb + e]) / evd[unsafe_offset=eb + e])
             else:
                 var ss1 = eva[unsafe_offset=eb + e]
                 var fo = evb[unsafe_offset=eb + e]
-                var ft = (mmrl + (f32lit(0.5) * alpha) * ss1) * ss1
-                ln.padd(ixto, Float64(c.m) * ft, Float64(c.p1) * ft, Float64(c.p2) * ft)
+                var ft = (mmrl + (flit[T](0.5) * alpha) * ss1) * ss1
+                ln.padd(ixto, FT(c.m) * ft, FT(c.p1) * ft, FT(c.p2) * ft)
                 if kind == EV_LOOP:
                     if ixto > 0:
-                        var inner = (((f32lit(0.5) * mmrl + (alpha * ss1) * RTHIRD) + (f32lit(0.5) * alpha) * fo) * ss1 +
+                        var inner = (((flit[T](0.5) * mmrl + (alpha * ss1) * FT(RTHIRD)) + (flit[T](0.5) * alpha) * fo) * ss1 +
                                      mmrl * fo)
-                        ln.madd(ixto, div_rn((Float64(c.m) * evc[unsafe_offset=eb + e]) * inner,
+                        ln.madd(ixto, fdiv[T]((FT(c.m) * evc[unsafe_offset=eb + e]) * inner,
                                              evd[unsafe_offset=eb + e], eve[unsafe_offset=eb + e]))
                     mmrl = mmrl + alpha * ss1
                 elif ixto <= n and ixto > 0:
-                    var inner = (((ss1 * alpha) * RTHIRD + 0.5 * (alpha * fo + mmrl)) * ss1 + mmrl * fo) * ss1
-                    ln.madd(ixto, div_rn(inner * (Float64(c.m) * evc[unsafe_offset=eb + e]),
+                    var inner = (((ss1 * alpha) * FT(RTHIRD) + 0.5 * (alpha * fo + mmrl)) * ss1 + mmrl * fo) * ss1
+                    ln.madd(ixto, fdiv[T](inner * (FT(c.m) * evc[unsafe_offset=eb + e]),
                                          evd[unsafe_offset=eb + e], eve[unsafe_offset=eb + e]))
             e += 1
         ix += 1
@@ -699,45 +783,50 @@ def trislab(mut ln: Line, xr: DP, xra: DP, xb: Int, ifloop: Bool, cmrelax: Float
     # right boundary injection
     if not ifloop and ln.bn.m != 0.0:
         var cn = ln.bn
-        var ss = xr[unsafe_offset=xb + n] - xra[unsafe_offset=xb + n]
+        var ss = FT(xr[unsafe_offset=xb + n]) - FT(xra[unsafe_offset=xb + n])
         ixto = 0
         while ixto <= n:
-            if xra[unsafe_offset=xb + n] < xr[unsafe_offset=xb + ixto]:
+            if FT(xra[unsafe_offset=xb + n]) < FT(xr[unsafe_offset=xb + ixto]):
                 break
             ixto += 1
-        var ft = xr[unsafe_offset=xb + ixto] - xra[unsafe_offset=xb + n]
+        var ft = FT(xr[unsafe_offset=xb + ixto]) - FT(xra[unsafe_offset=xb + n])
         var f = ft / ss
-        ln.padd(ixto, f * Float64(cn.m), f * Float64(cn.p1), f * Float64(cn.p2))
-        var dxt = xr[unsafe_offset=xb + ixto] - xr[unsafe_offset=xb + ixto - 1]
-        ln.madd(ixto, (((f32lit(0.5) * (1.0 - ft / dxt)) * ft) / ss) * Float64(cn.m))
+        ln.padd(ixto, f * FT(cn.m), f * FT(cn.p1), f * FT(cn.p2))
+        var dxt = FT(xr[unsafe_offset=xb + ixto]) - FT(xr[unsafe_offset=xb + ixto - 1])
+        ln.madd(ixto, (((flit[T](0.5) * (1.0 - ft / dxt)) * ft) / ss) * FT(cn.m))
         ixto += 1
         while ixto <= n:
-            dxt = xr[unsafe_offset=xb + ixto] - xr[unsafe_offset=xb + ixto - 1]
+            dxt = FT(xr[unsafe_offset=xb + ixto]) - FT(xr[unsafe_offset=xb + ixto - 1])
             var g = dxt / ss
-            ln.pset(ixto, g * Float64(cn.m), g * Float64(cn.p1), g * Float64(cn.p2))
+            ln.pset(ixto, g * FT(cn.m), g * FT(cn.p1), g * FT(cn.p2))
             ixto += 1
     if ln.stream:
         ln.finish()
 
 
-def spec_kernel(nt: Int64, nsp32: Int32, nsrc32: Int32, n32: Int32, nother32: Int32,
+def spec_kernel[T: DType = DType.float64, MODE: Int = 0](nt: Int64, ntp: Int64, nssp32: Int32, nsp32: Int32, nsrc32: Int32, n32: Int32, nother32: Int32,
                 sj: Int64, slev: Int64, cs: Int64,
                 im: GP, imy: GP, io1: GP, io2: GP, om: GP, omy: GP, oo1: GP, oo2: GP,
                 xrf: DP, xrt: DP, wind: GP, bndl: GP, bndr: GP, nbl: Int32, nbr: Int32, bspl: IP, bspr: IP,
                 btl: Int32, btr: Int32, ione: Int32, thr: GP, abs_sec: Float32, sec: Float32,
                 ifmom: Int32, haveneg: Int32, cmrelax: Float32, ifloop32: Int32, part: DP, err: IP,
                 evk: IP, eva: DP, evb: DP, evc: DP, evd: DP, eve: DP, evo: IP):
-    var tid = Int(global_idx.x)
-    if tid >= Int(nt):
+    # threads come in lines of nssp >= nsp*nsrc (padded so that a warp does not straddle two lines)
+    var tidp = Int(global_idx.x)
+    if tidp >= Int(ntp):
         return
     var nsp = Int(nsp32)
     var nsrc = Int(nsrc32)
     var n = Int(n32)
     var nother = Int(nother32)
-    var sp = tid % nsp
-    var r = tid // nsp
-    var src = r % nsrc
-    var L = r // nsrc
+    var nssp = Int(nssp32)
+    var spp = tidp % nssp
+    if spp >= nsp * nsrc:
+        return
+    var L = tidp // nssp
+    var tid = spp + nsp * nsrc * L
+    var sp = spp % nsp
+    var src = spp // nsp
     var j = L % nother
     var lev = L // nother
     var base = sp + nsp * src + j * Int(sj) + lev * Int(slev)
@@ -780,7 +869,7 @@ def spec_kernel(nt: Int64, nsp32: Int32, nsrc32: Int32, n32: Int32, nother32: In
                         if src == 0:
                             garb += Float64(fm)
                     else:
-                        err[unsafe_offset=E_BND_NEG] = 1
+                        set_flag(err, E_BND_NEG)
             if Int(ione) == sp:
                 ln.b0 = Cell(air_l, 0.0, 0.0, 0.0)
                 in0 += Float64(air_l)
@@ -796,11 +885,16 @@ def spec_kernel(nt: Int64, nsp32: Int32, nsrc32: Int32, n32: Int32, nother32: In
                         if src == 0:
                             garb += Float64(fm)
                     else:
-                        err[unsafe_offset=E_BND_NEG] = 1
+                        set_flag(err, E_BND_NEG)
             if Int(ione) == sp:
                 ln.bn = Cell(air_r, 0.0, 0.0, 0.0)
                 inm += Float64(air_r)
 
+    comptime if MODE == 1:
+        part[unsafe_offset=tid] = garb
+        return
+    comptime if MODE == 2:
+        skip = True
     if skip:
         for i in range(1, n + 1):
             var k = ln.idx(i)
@@ -809,12 +903,13 @@ def spec_kernel(nt: Int64, nsp32: Int32, nsrc32: Int32, n32: Int32, nother32: In
             oo1[unsafe_offset=k] = 0.0
             oo2[unsafe_offset=k] = 0.0
     else:
-        trislab(ln, xrf, xrt, L * (n + 1), ifloop, cmrelax, err, L, evk, eva, evb, evc, evd, eve, evo)
+        trislab[T](ln, xrf, xrt, L * (n + 1), ifloop, cmrelax, err, L, evk, rebind[Pointer[Scalar[T], MutAnyOrigin]](eva), rebind[Pointer[Scalar[T], MutAnyOrigin]](evb),
+                   rebind[Pointer[Scalar[T], MutAnyOrigin]](evc), rebind[Pointer[Scalar[T], MutAnyOrigin]](evd), rebind[Pointer[Scalar[T], MutAnyOrigin]](eve), evo)
         garb += ln.garb
         if ln.bad == 1:
-            err[unsafe_offset=E_NAN_MASS] = 1
+            set_flag(err, E_NAN_MASS)
         elif ln.bad == 2:
-            err[unsafe_offset=E_CB] = 1
+            set_flag(err, E_CB)
         # return masses and moments; small masses to garbage
         for i in range(1, n + 1 if not ln.stream else 1):
             var k = ln.idx(i)
@@ -826,7 +921,7 @@ def spec_kernel(nt: Int64, nsp32: Int32, nsrc32: Int32, n32: Int32, nother32: In
                 oo1[unsafe_offset=k] = 0.0
                 oo2[unsafe_offset=k] = 0.0
             elif not (abs(fm) > 0.0):
-                err[unsafe_offset=E_NAN_MASS] = 1
+                set_flag(err, E_NAN_MASS)
         if not ifloop:
             out0 += Float64(ln.o0m)
             outm += Float64(ln.onm)
@@ -910,7 +1005,7 @@ comptime NVERR = 14
 comptime REAL_MISSING: Float32 = -999998980358144.0
 
 
-struct VCol(TrivialRegisterPassable):
+struct VCol[T: DType](TrivialRegisterPassable):
     """Thread-local column arrays."""
     var pin: UP      # [3][NZ2] passengers in: mass, x moment, y moment (levels 0..nz+1)
     var pout: UP     # [3][NZ2]
@@ -919,17 +1014,17 @@ struct VCol(TrivialRegisterPassable):
     var w: UP        # [NZ2] windRightTmp 0..nz
     var pt: UP       # [NZ2] passtime scratch for cb_fwd
     var rr: UP       # [NZ2] rho_over_R 0..nz
-    var xr: UDP       # [NZ2] cell boundaries
-    var xa: UDP       # [NZ2] advected boundaries
-    var da: UDP       # [NZ2] A
-    var db: UDP       # [NZ2] B
-    var dc: UDP       # [NZ2] C
-    var dp: UDP       # [NZ2] P
-    var dq: UDP       # [3][NZ2] Q
+    var xr: Pointer[Scalar[Self.T], MutUntrackedOrigin]       # [NZ2] cell boundaries
+    var xa: Pointer[Scalar[Self.T], MutUntrackedOrigin]       # [NZ2] advected boundaries
+    var da: Pointer[Scalar[Self.T], MutUntrackedOrigin]       # [NZ2] A
+    var db: Pointer[Scalar[Self.T], MutUntrackedOrigin]       # [NZ2] B
+    var dc: Pointer[Scalar[Self.T], MutUntrackedOrigin]       # [NZ2] C
+    var dp: Pointer[Scalar[Self.T], MutUntrackedOrigin]       # [NZ2] P
+    var dq: Pointer[Scalar[Self.T], MutUntrackedOrigin]       # [3][NZ2] Q
 
     @always_inline
-    def __init__(out self, pin: UP, pout: UP, cm: UP, mo: UP, w: UP, pt: UP, rr: UP, xr: UDP, xa: UDP,
-                 da: UDP, db: UDP, dc: UDP, dp: UDP, dq: UDP):
+    def __init__(out self, pin: UP, pout: UP, cm: UP, mo: UP, w: UP, pt: UP, rr: UP, xr: Pointer[Scalar[Self.T], MutUntrackedOrigin], xa: Pointer[Scalar[Self.T], MutUntrackedOrigin],
+                 da: Pointer[Scalar[Self.T], MutUntrackedOrigin], db: Pointer[Scalar[Self.T], MutUntrackedOrigin], dc: Pointer[Scalar[Self.T], MutUntrackedOrigin], dp: Pointer[Scalar[Self.T], MutUntrackedOrigin], dq: Pointer[Scalar[Self.T], MutUntrackedOrigin]):
         self.pin = pin
         self.pout = pout
         self.cm = cm
@@ -948,7 +1043,8 @@ struct VCol(TrivialRegisterPassable):
 
 @always_inline
 def vset_flag(err: IP, k: Int):
-    err[unsafe_offset=k] = 1
+    if err[unsafe_offset=k] == 0:     # read first: no store storm on one address
+        err[unsafe_offset=k] = 1
 
 
 @always_inline
@@ -1004,10 +1100,11 @@ def settling_pa(t: Float32, p: Float32, rho_lev: Float32, rh: Float32, dmm: Floa
 
 
 @always_inline
-def vtrislab(v: VCol, n: Int, istart: Int, iend: Int, haveneg: Bool, thr: Float32, err: IP):
+def vtrislab[T: DType = DType.float64](v: VCol[T], n: Int, istart: Int, iend: Int, haveneg: Bool, thr: Float32, err: IP):
     """advect_mass_trislab, ifLoop = .false., nPass = 2, cmrelax = 1, ifCMout = .true.
     pin/cm -> pout/mo with v.xr (lineParams) and v.xa (lineParamsAdvected)."""
-    var fzc_max: Float64 = 1.0 / 6.0
+    comptime FT = Scalar[T]
+    var fzc_max: FT = 1.0 / 6.0
     var dm = drop_mass()
     var xr = v.xr
     var xa = v.xa
@@ -1032,14 +1129,14 @@ def vtrislab(v: VCol, n: Int, istart: Int, iend: Int, haveneg: Bool, thr: Float3
             var dxt = xr[unsafe_offset=ixto] - xr[unsafe_offset=ixto - 1]
             var f = dxt / ss
             for r in range(3):
-                v.pout[unsafe_offset=r * NZ2 + ixto] = Float32(f * Float64(v.pin[unsafe_offset=r * NZ2]))
+                v.pout[unsafe_offset=r * NZ2 + ixto] = Float32(f * FT(v.pin[unsafe_offset=r * NZ2]))
             ixto += 1
         var ft = xa[unsafe_offset=0] - xr[unsafe_offset=ixto - 1]
         var f = ft / ss
         for r in range(3):
-            v.pout[unsafe_offset=r * NZ2 + ixto] = Float32(f * Float64(v.pin[unsafe_offset=r * NZ2]))
+            v.pout[unsafe_offset=r * NZ2 + ixto] = Float32(f * FT(v.pin[unsafe_offset=r * NZ2]))
         var dxt = xr[unsafe_offset=ixto] - xr[unsafe_offset=ixto - 1]
-        v.mo[unsafe_offset=ixto] = Float32((f32lit(-0.5) * (1.0 - ft / dxt)) * Float64(v.pout[unsafe_offset=ixto]))
+        v.mo[unsafe_offset=ixto] = Float32((flit[T](-0.5) * (1.0 - ft / dxt)) * FT(v.pout[unsafe_offset=ixto]))
         ix = 1
     var xn = xr[unsafe_offset=n]
     var ilast = min(iend, n)
@@ -1050,14 +1147,14 @@ def vtrislab(v: VCol, n: Int, istart: Int, iend: Int, haveneg: Bool, thr: Float3
             continue
         var p1 = v.pin[unsafe_offset=NZ2 + ix]
         var p2 = v.pin[unsafe_offset=2 * NZ2 + ix]
-        var fzc = Float64(v.cm[unsafe_offset=ix] * Float32(1.0))
+        var fzc = FT(v.cm[unsafe_offset=ix] * Float32(1.0))
         if abs(fzc) >= 0.5:
             vset_flag(err, VE_ZC_MSG)
             if haveneg:
                 fzc = 0.0
             else:
                 if abs(fzc) < 0.5001:
-                    fzc = f32lit(0.999) * fzc
+                    fzc = flit[T](0.999) * fzc
                 else:
                     vset_flag(err, VE_ZC_BAD)
                     return
@@ -1080,7 +1177,7 @@ def vtrislab(v: VCol, n: Int, istart: Int, iend: Int, haveneg: Bool, thr: Float3
             if bl_tmp < xr[unsafe_offset=ixto]:
                 break
             ixto += 1
-        if not (ss > DROP_FRACTION * (xr[unsafe_offset=ix] - xr[unsafe_offset=ix - 1])):
+        if not (ss > FT(DROP_FRACTION) * (xr[unsafe_offset=ix] - xr[unsafe_offset=ix - 1])):
             if not (ss >= 0.0):
                 vset_flag(err, VE_SLAB_NEG)
             v.pout[unsafe_offset=ixto] = v.pout[unsafe_offset=ixto] + m
@@ -1089,27 +1186,27 @@ def vtrislab(v: VCol, n: Int, istart: Int, iend: Int, haveneg: Bool, thr: Float3
             if ixto >= 1 and ixto <= n:
                 var geo = (br_abs + bl_abs) - (xr[unsafe_offset=ixto] + xr[unsafe_offset=ixto - 1])
                 var dxt = xr[unsafe_offset=ixto] - xr[unsafe_offset=ixto - 1]
-                v.mo[unsafe_offset=ixto] = Float32(Float64(v.mo[unsafe_offset=ixto]) +
-                                                   (Float64(m * Float32(0.5)) * geo) / dxt)
+                v.mo[unsafe_offset=ixto] = Float32(FT(v.mo[unsafe_offset=ixto]) +
+                                                   (FT(m * Float32(0.5)) * geo) / dxt)
             ix += 1
             continue
         # gfortran's unit-stride version of this loop multiplies by 1/SS (the last piece divides)
         var rss = 1.0 / ss
-        var halpha = f32lit(0.5) * alpha
+        var halpha = flit[T](0.5) * alpha
         while br_abs > xr[unsafe_offset=ixto]:
             var br_tmp = xr[unsafe_offset=ixto]
             var ss1 = (br_tmp - bl_tmp) * rss
-            var ft = (mmrl + (f32lit(0.5) * alpha) * ss1) * ss1
-            v.pout[unsafe_offset=ixto] = Float32(Float64(v.pout[unsafe_offset=ixto]) + Float64(m) * ft)
-            v.pout[unsafe_offset=NZ2 + ixto] = Float32(Float64(v.pout[unsafe_offset=NZ2 + ixto]) + Float64(p1) * ft)
-            v.pout[unsafe_offset=2 * NZ2 + ixto] = Float32(Float64(v.pout[unsafe_offset=2 * NZ2 + ixto]) +
-                                                           Float64(p2) * ft)
+            var ft = (mmrl + (flit[T](0.5) * alpha) * ss1) * ss1
+            v.pout[unsafe_offset=ixto] = Float32(FT(v.pout[unsafe_offset=ixto]) + FT(m) * ft)
+            v.pout[unsafe_offset=NZ2 + ixto] = Float32(FT(v.pout[unsafe_offset=NZ2 + ixto]) + FT(p1) * ft)
+            v.pout[unsafe_offset=2 * NZ2 + ixto] = Float32(FT(v.pout[unsafe_offset=2 * NZ2 + ixto]) +
+                                                           FT(p2) * ft)
             if ixto > 0:
                 var fo = (bl_tmp - 0.5 * (xr[unsafe_offset=ixto] + xr[unsafe_offset=ixto - 1])) * rss
                 var dxt = xr[unsafe_offset=ixto] - xr[unsafe_offset=ixto - 1]
-                var inner = (((f32lit(0.5) * mmrl + (alpha * ss1) * RTHIRD) + halpha * fo) * ss1 + mmrl * fo)
-                v.mo[unsafe_offset=ixto] = Float32(Float64(v.mo[unsafe_offset=ixto]) +
-                                                   ((Float64(m) * (br_tmp - bl_tmp)) * inner) / dxt)
+                var inner = (((flit[T](0.5) * mmrl + (alpha * ss1) * FT(RTHIRD)) + halpha * fo) * ss1 + mmrl * fo)
+                v.mo[unsafe_offset=ixto] = Float32(FT(v.mo[unsafe_offset=ixto]) +
+                                                   ((FT(m) * (br_tmp - bl_tmp)) * inner) / dxt)
             mmrl = mmrl + alpha * ss1
             bl_tmp = xr[unsafe_offset=ixto]
             ixto += 1
@@ -1120,16 +1217,16 @@ def vtrislab(v: VCol, n: Int, istart: Int, iend: Int, haveneg: Bool, thr: Float3
             ix += 1
             continue
         var ss1 = (br_tmp - bl_tmp) / ss
-        var ft = (mmrl + (f32lit(0.5) * alpha) * ss1) * ss1
-        v.pout[unsafe_offset=ixto] = Float32(Float64(v.pout[unsafe_offset=ixto]) + Float64(m) * ft)
-        v.pout[unsafe_offset=NZ2 + ixto] = Float32(Float64(v.pout[unsafe_offset=NZ2 + ixto]) + Float64(p1) * ft)
-        v.pout[unsafe_offset=2 * NZ2 + ixto] = Float32(Float64(v.pout[unsafe_offset=2 * NZ2 + ixto]) +
-                                                       Float64(p2) * ft)
+        var ft = (mmrl + (flit[T](0.5) * alpha) * ss1) * ss1
+        v.pout[unsafe_offset=ixto] = Float32(FT(v.pout[unsafe_offset=ixto]) + FT(m) * ft)
+        v.pout[unsafe_offset=NZ2 + ixto] = Float32(FT(v.pout[unsafe_offset=NZ2 + ixto]) + FT(p1) * ft)
+        v.pout[unsafe_offset=2 * NZ2 + ixto] = Float32(FT(v.pout[unsafe_offset=2 * NZ2 + ixto]) +
+                                                       FT(p2) * ft)
         if ixto <= n and ixto > 0:
             var fo = (bl_tmp - 0.5 * (xr[unsafe_offset=ixto] + xr[unsafe_offset=ixto - 1])) / ss
             var dxt = xr[unsafe_offset=ixto] - xr[unsafe_offset=ixto - 1]
-            var inner = (((ss1 * alpha) * RTHIRD + 0.5 * (alpha * fo + mmrl)) * ss1 + mmrl * fo) * ss1
-            v.mo[unsafe_offset=ixto] = Float32(Float64(v.mo[unsafe_offset=ixto]) + (inner * (Float64(m) * ss)) / dxt)
+            var inner = (((ss1 * alpha) * FT(RTHIRD) + 0.5 * (alpha * fo + mmrl)) * ss1 + mmrl * fo) * ss1
+            v.mo[unsafe_offset=ixto] = Float32(FT(v.mo[unsafe_offset=ixto]) + (inner * (FT(m) * ss)) / dxt)
         ix += 1
 
     # right (top) boundary
@@ -1143,18 +1240,18 @@ def vtrislab(v: VCol, n: Int, istart: Int, iend: Int, haveneg: Bool, thr: Float3
             var ft = xr[unsafe_offset=ixto] - xa[unsafe_offset=n]
             var f = ft / ss
             for r in range(3):
-                v.pout[unsafe_offset=r * NZ2 + ixto] = Float32(Float64(v.pout[unsafe_offset=r * NZ2 + ixto]) +
-                                                               f * Float64(v.pin[unsafe_offset=r * NZ2 + n + 1]))
+                v.pout[unsafe_offset=r * NZ2 + ixto] = Float32(FT(v.pout[unsafe_offset=r * NZ2 + ixto]) +
+                                                               f * FT(v.pin[unsafe_offset=r * NZ2 + n + 1]))
             var dxt = xr[unsafe_offset=ixto] - xr[unsafe_offset=ixto - 1]
-            v.mo[unsafe_offset=ixto] = Float32(Float64(v.mo[unsafe_offset=ixto]) +
-                                               (((f32lit(0.5) * (1.0 - ft / dxt)) * ft) / ss) *
-                                               Float64(v.pin[unsafe_offset=n + 1]))
+            v.mo[unsafe_offset=ixto] = Float32(FT(v.mo[unsafe_offset=ixto]) +
+                                               (((flit[T](0.5) * (1.0 - ft / dxt)) * ft) / ss) *
+                                               FT(v.pin[unsafe_offset=n + 1]))
             ixto += 1
             while ixto <= n:
                 dxt = xr[unsafe_offset=ixto] - xr[unsafe_offset=ixto - 1]
                 var g = dxt / ss
                 for r in range(3):
-                    v.pout[unsafe_offset=r * NZ2 + ixto] = Float32(g * Float64(v.pin[unsafe_offset=r * NZ2 + n + 1]))
+                    v.pout[unsafe_offset=r * NZ2 + ixto] = Float32(g * FT(v.pin[unsafe_offset=r * NZ2 + n + 1]))
                 ixto += 1
 
     # ifCMout: moments to centres of mass
@@ -1175,12 +1272,13 @@ def vtrislab(v: VCol, n: Int, istart: Int, iend: Int, haveneg: Bool, thr: Float3
 
 
 @always_inline
-def vcellbounds(v: VCol, colf: GP, cb: Int, n: Int, tsign: Float32, vs: UP, settle: Bool, fwfac: Float32,
+def vcellbounds[T: DType = DType.float64](v: VCol[T], colf: GP, cb: Int, n: Int, tsign: Float32, vs: UP, settle: Bool, fwfac: Float32,
                 abs_sec: Float32, err: IP, tab: XP):
     """advect_cellboundaries for the column: w = timeSign*(wind_right + vSettling)."""
+    comptime FT = Scalar[T]
     v.xr[unsafe_offset=0] = 0.0
     for i in range(1, n + 1):
-        v.xr[unsafe_offset=i] = v.xr[unsafe_offset=i - 1] + Float64(colf[unsafe_offset=cb + n + i])
+        v.xr[unsafe_offset=i] = v.xr[unsafe_offset=i - 1] + FT(colf[unsafe_offset=cb + n + i])
     for i in range(n + 1):
         var wr = colf[unsafe_offset=cb + i]
         if settle:
@@ -1189,7 +1287,7 @@ def vcellbounds(v: VCol, colf: GP, cb: Int, n: Int, tsign: Float32, vs: UP, sett
     var wg = rebind[GP](v.w)
     var pg = rebind[GP](v.pt)
     if fwfac > -1.0:
-        if cb_fwd(wg, 0, n, False, Float32(0.0), fwfac + Float32(1.0), rebind[DP](v.xr), rebind[DP](v.xa), pg, 0, abs_sec, tab) != 0:
+        if cb_fwd[T](wg, 0, n, False, Float32(0.0), fwfac + Float32(1.0), rebind[Pointer[Scalar[T], MutAnyOrigin]](v.xr), rebind[Pointer[Scalar[T], MutAnyOrigin]](v.xa), pg, 0, abs_sec, tab) != 0:
             vset_flag(err, VE_CB)
     else:
         for i in range(n + 1):
@@ -1198,10 +1296,11 @@ def vcellbounds(v: VCol, colf: GP, cb: Int, n: Int, tsign: Float32, vs: UP, sett
 
 
 @always_inline
-def vdiffuse(v: VCol, prow: UP, cmd: UP, colf: GP, cold: DP, cb: Int, db: Int, n: Int, nzm: Int,
+def vdiffuse[T: DType = DType.float64](v: VCol[T], prow: UP, cmd: UP, colf: GP, cold: DP, cb: Int, db: Int, n: Int, nzm: Int,
              pm: UP, sec_abs: Float32, vd: Float32, cmrel: Bool, err: IP, dbg: DP, dbgon: Bool) -> Float32:
     """Vertical diffusion of the 3 passenger rows prow[r*NZ2 + 0..nz] (mass and the x, y moments) with the
     z centres of mass cmd (relaxed here if cmrel). vd < -0.5: no dry deposition. Returns passDiff(0,0)."""
+    comptime FT = Scalar[T]
     var o_rho = 2 * n + 1
     var o_gdp = 3 * n + 2
     var o_cmr = 4 * n + 2
@@ -1217,23 +1316,23 @@ def vdiffuse(v: VCol, prow: UP, cmd: UP, colf: GP, cold: DP, cb: Int, db: Int, n
     var rr = v.rr
     var ilm = 1
     var rs: Float32 = 0.0
-    var pprev = Float64(pm[unsafe_offset=0])
+    var pprev = FT(pm[unsafe_offset=0])
     var frac: Float32 = 1.0
     var rhoprev = colf[unsafe_offset=cb + o_rho + 1]
     for il in range(1, n + 1):
         var c = cmd[unsafe_offset=il]
-        var pcm = cold[unsafe_offset=db + il] * Float64(c + Float32(0.5)) + \
-                  cold[unsafe_offset=db + il - 1] * Float64(Float32(0.5) - c)
-        while Float64(pm[unsafe_offset=ilm]) > pcm:
+        var pcm = FT(cold[unsafe_offset=db + il]) * FT(c + Float32(0.5)) + \
+                  FT(cold[unsafe_offset=db + il - 1]) * FT(Float32(0.5) - c)
+        while FT(pm[unsafe_offset=ilm]) > pcm:
             rs = rs + colf[unsafe_offset=cb + o_rd + ilm] * frac
-            pprev = Float64(pm[unsafe_offset=ilm])
+            pprev = FT(pm[unsafe_offset=ilm])
             frac = 1.0
             ilm += 1
             if ilm > nzm + 1:
                 vset_flag(err, VE_LEVMET)
                 ilm = nzm + 1
                 break
-        frac = Float32((pcm - pprev) / Float64(pm[unsafe_offset=ilm] - pm[unsafe_offset=ilm - 1]))
+        frac = Float32((pcm - pprev) / FT(pm[unsafe_offset=ilm] - pm[unsafe_offset=ilm - 1]))
         rs = colf[unsafe_offset=cb + o_rd + ilm] * frac + rs
         if not (rs > 0.0):
             if not (rs == 0.0):
@@ -1244,7 +1343,7 @@ def vdiffuse(v: VCol, prow: UP, cmd: UP, colf: GP, cold: DP, cb: Int, db: Int, n
         rhoprev = rho_l
         rs = 0.0
         pprev = pcm
-        frac = Float32((Float64(pm[unsafe_offset=ilm]) - pcm) / Float64(pm[unsafe_offset=ilm] - pm[unsafe_offset=ilm - 1]))
+        frac = Float32((FT(pm[unsafe_offset=ilm]) - pcm) / FT(pm[unsafe_offset=ilm] - pm[unsafe_offset=ilm - 1]))
     rr[unsafe_offset=n] = 0.0
     var om_max = Float32(1.0) / sec_abs
     var om_lim = Float32(25.0) / sec_abs
@@ -1269,22 +1368,22 @@ def vdiffuse(v: VCol, prow: UP, cmd: UP, colf: GP, cold: DP, cb: Int, db: Int, n
     rr[unsafe_offset=0] = vdl * colf[unsafe_offset=cb + o_rho]
     rr[unsafe_offset=n] = 0.0
     # ---- make_diffusion_passengers
-    var tau = Float64(sec_abs / Float32(max(1, nst)))
+    var tau = FT(sec_abs / Float32(max(1, nst)))
     if dbgon:
         dbg[unsafe_offset=0] = Float64(nst)
-        dbg[unsafe_offset=180] = tau
+        dbg[unsafe_offset=180] = Float64(tau)
         dbg[unsafe_offset=181] = Float64(vdl)
         for i in range(n + 2):
             dbg[unsafe_offset=1 + i] = Float64(rr[unsafe_offset=i])
             dbg[unsafe_offset=20 + i] = Float64(prow[unsafe_offset=i])
             dbg[unsafe_offset=140 + i] = Float64(prow[unsafe_offset=NZ2 + i])
             dbg[unsafe_offset=200 + i] = Float64(cmd[unsafe_offset=i])
-    var xmc: Float64 = 0.0
-    var xpp: Float64 = 0.0
+    var xmc: FT = 0.0
+    var xpp: FT = 0.0
     for il in range(ilmin, n):
-        var t = Float64(rr[unsafe_offset=il]) * tau
-        var g0 = Float64(colf[unsafe_offset=cb + o_gdp + il - 1]) if il >= 1 else 0.0
-        var g1 = Float64(colf[unsafe_offset=cb + o_gdp + il])
+        var t = FT(rr[unsafe_offset=il]) * tau
+        var g0 = FT(colf[unsafe_offset=cb + o_gdp + il - 1]) if il >= 1 else 0.0
+        var g1 = FT(colf[unsafe_offset=cb + o_gdp + il])
         var xpc = g0 * t
         var xmn = g1 * t
         v.da[unsafe_offset=il] = -xpp
@@ -1298,37 +1397,44 @@ def vdiffuse(v: VCol, prow: UP, cmd: UP, colf: GP, cold: DP, cb: Int, db: Int, n
     v.da[unsafe_offset=n] = -xpp
     v.db[unsafe_offset=n] = xmc + 1.0
     v.dc[unsafe_offset=n] = 0.0
-    var mb: Float64 = 0.0
-    var mba: Float64 = 0.0
+    var mb: FT = 0.0
+    var mba: FT = 0.0
     for il in range(ilmin, n + 1):
-        mb += Float64(prow[unsafe_offset=il])
-        mba += Float64(abs(prow[unsafe_offset=il]))
-    for _ in range(nst):
-        var rb = 1.0 / v.db[unsafe_offset=ilmin]
+        mb += FT(prow[unsafe_offset=il])
+        mba += FT(abs(prow[unsafe_offset=il]))
+    # the matrix is the same in every sweep: factorize once (same operations, same results);
+    # db(i+1) is replaced by 1/den after its use
+    var rb: FT = 0.0
+    var rl: FT = 0.0
+    if nst > 0:
+        rb = 1.0 / v.db[unsafe_offset=ilmin]
         v.dp[unsafe_offset=ilmin] = -(v.dc[unsafe_offset=ilmin] / v.db[unsafe_offset=ilmin])
-        for r in range(3):
-            v.dq[unsafe_offset=r * NZ2 + ilmin] = Float64(prow[unsafe_offset=r * NZ2 + ilmin]) * rb
         for i in range(ilmin, n - 1):
             var den = v.dp[unsafe_offset=i] * v.da[unsafe_offset=i + 1] + v.db[unsafe_offset=i + 1]
             v.dp[unsafe_offset=i + 1] = -(v.dc[unsafe_offset=i + 1] / den)
-            var rd = 1.0 / den
-            for r in range(3):
-                v.dq[unsafe_offset=r * NZ2 + i + 1] = (Float64(prow[unsafe_offset=r * NZ2 + i + 1]) -
-                                                      v.dq[unsafe_offset=r * NZ2 + i] * v.da[unsafe_offset=i + 1]) * rd
-        var rl = 1.0 / (v.dp[unsafe_offset=n - 1] * v.da[unsafe_offset=n] + v.db[unsafe_offset=n])
+            v.db[unsafe_offset=i + 1] = 1.0 / den
+        rl = 1.0 / (v.dp[unsafe_offset=n - 1] * v.da[unsafe_offset=n] + v.db[unsafe_offset=n])
+    for _ in range(nst):
         for r in range(3):
-            v.dq[unsafe_offset=r * NZ2 + n] = (Float64(prow[unsafe_offset=r * NZ2 + n]) -
+            v.dq[unsafe_offset=r * NZ2 + ilmin] = FT(prow[unsafe_offset=r * NZ2 + ilmin]) * rb
+        for i in range(ilmin, n - 1):
+            var rd = v.db[unsafe_offset=i + 1]
+            for r in range(3):
+                v.dq[unsafe_offset=r * NZ2 + i + 1] = (FT(prow[unsafe_offset=r * NZ2 + i + 1]) -
+                                                      v.dq[unsafe_offset=r * NZ2 + i] * v.da[unsafe_offset=i + 1]) * rd
+        for r in range(3):
+            v.dq[unsafe_offset=r * NZ2 + n] = (FT(prow[unsafe_offset=r * NZ2 + n]) -
                                               v.dq[unsafe_offset=r * NZ2 + n - 1] * v.da[unsafe_offset=n]) * rl
             prow[unsafe_offset=r * NZ2 + n] = Float32(v.dq[unsafe_offset=r * NZ2 + n])
         var i = n - 1
         while i >= ilmin:
             for r in range(3):
                 prow[unsafe_offset=r * NZ2 + i] = Float32(v.dq[unsafe_offset=r * NZ2 + i] + v.dp[unsafe_offset=i] *
-                                                          Float64(prow[unsafe_offset=r * NZ2 + i + 1]))
+                                                          FT(prow[unsafe_offset=r * NZ2 + i + 1]))
             i -= 1
-    var ma: Float64 = 0.0
+    var ma: FT = 0.0
     for il in range(ilmin, n + 1):
-        ma += Float64(prow[unsafe_offset=il])
+        ma += FT(prow[unsafe_offset=il])
     if not (abs(ma - mb) <= mba * 1.0e-4):
         vset_flag(err, VE_DIFF_MASS)
     if dbgon:
@@ -1372,13 +1478,58 @@ def vwrite_zero(om: GP, ox: GP, oy: GP, oz: GP, k0: Int, cs: Int, n: Int):
         oz[unsafe_offset=k] = 0.0
 
 
-def vkernel(phase32: Int32, nthr: Int64, nsp32: Int32, nsrc32: Int32, nz32: Int32, nzm32: Int32, ncol: Int64,
+@always_inline
+def vbounds[T: DType](v: VCol[T], colf: GP, cb: Int, n: Int, tsign: Float32, vs: UP, settle: Bool, fwfac: Float32,
+            abs_sec: Float32, err: IP, tab: XP, xcb: DP, col: Int):
+    """Cell boundaries: settling species compute their own, the others take the column's (vcol_kernel)."""
+    if settle:
+        vcellbounds[T](v, colf, cb, n, tsign, vs, settle, fwfac, abs_sec, err, tab)
+        return
+    var b = col * 2 * (n + 1)
+    for i in range(n + 1):
+        v.xr[unsafe_offset=i] = Scalar[T](xcb[unsafe_offset=b + i])
+        v.xa[unsafe_offset=i] = Scalar[T](xcb[unsafe_offset=b + n + 1 + i])
+
+
+def vcol_kernel[T: DType = DType.float64](ncol: Int64, nsrc32: Int32, nz32: Int32, nzm32: Int32, colf: GP, abm: GP, cv: IP,
+                tsign: Float32, fwfac: Float32, abs_sec: Float32, err: IP, tab: XP, xcb: DP, pmc: GP):
+    """Per column: the meteo pressures a + b*ps and the cell boundaries of the non-settling species."""
+    var col = Int(global_idx.x)
+    if col >= Int(ncol):
+        return
+    var n = Int(nz32)
+    var nzm = Int(nzm32)
+    var nsrc = Int(nsrc32)
+    var ncf = 7 * n + nzm + 8
+    var cb = col * ncf
+    var psd = Float64(colf[unsafe_offset=cb + 7 * n + nzm + 7])
+    var pb = col * (nzm + 2)
+    for k in range(nzm + 2):
+        pmc[unsafe_offset=pb + k] = Float32(Float64(abm[unsafe_offset=k]) + Float64(abm[unsafe_offset=nzm + 2 + k]) * psd)
+    if cv[unsafe_offset=(nsrc + 1) * col + nsrc] == 0:
+        return
+    var wv = rebind[UP](stack_allocation[NZ2, Float32]())
+    var ptv = rebind[UP](stack_allocation[NZ2, Float32]())
+    var vsv = rebind[UP](stack_allocation[NZ2, Float32]())
+    comptime UT = Pointer[Scalar[T], MutUntrackedOrigin]
+    var d = rebind[UT](stack_allocation[NZ2, Scalar[T]]())
+    var v = VCol[T](wv, wv, wv, wv, wv, ptv, wv,
+                    rebind[UT](stack_allocation[NZ2, Scalar[T]]()), rebind[UT](stack_allocation[NZ2, Scalar[T]]()),
+                    d, d, d, d, d)
+    vcellbounds[T](v, colf, cb, n, tsign, vsv, False, fwfac, abs_sec, err, tab)
+    var b = col * 2 * (n + 1)
+    for i in range(n + 1):
+        xcb[unsafe_offset=b + i] = Float64(v.xr[unsafe_offset=i])
+        xcb[unsafe_offset=b + n + 1 + i] = Float64(v.xa[unsafe_offset=i])
+
+
+def vkernel[MODE: Int = 0, T: DType = DType.float64](phase32: Int32, nthr: Int64, nsp32: Int32, nsrc32: Int32, nz32: Int32, nzm32: Int32, ncol: Int64,
             im: GP, ix_: GP, iy_: GP, iz_: GP, om: GP, ox: GP, oy: GP, oz: GP,
             colf: GP, cold: DP, abm: GP, spi: IP, spf: GP, bnd: GP, nbt32: Int32, cv: IP,
             m1: GP, zref: GP, vdv: GP, ddep: GP, ngas32: Int32, ndep32: Int32,
             part: DP, err: IP, sec: Float32, tsign: Float32, advfirst32: Int32, ifmom32: Int32, haveneg32: Int32,
             fwfac: Float32, cmrel32: Int32, settle32: Int32, humdep32: Int32, defrh: Float32, topdir32: Int32,
-            ione32: Int32, dbg: DP, dbgcol: Int64, dbgsp: Int32, tab: XP):
+            ione32: Int32, dbg: DP, dbgcol: Int64, dbgsp: Int32, tab: XP, xcb: DP, pmc: GP):
     var tid = Int(global_idx.x)
     if tid >= Int(nthr):
         return
@@ -1422,12 +1573,12 @@ def vkernel(phase32: Int32, nthr: Int64, nsp32: Int32, nsrc32: Int32, nz32: Int3
     var ptv = rebind[UP](stack_allocation[NZ2, Float32]())
     var rrv = rebind[UP](stack_allocation[NZ2, Float32]())
     var vsv = rebind[UP](stack_allocation[NZ2, Float32]())
-    var pmv = rebind[UP](stack_allocation[96, Float32]())
-    var v = VCol(pin, pout, cmv, mov, wv, ptv, rrv,
-                 rebind[UDP](stack_allocation[NZ2, Float64]()), rebind[UDP](stack_allocation[NZ2, Float64]()),
-                 rebind[UDP](stack_allocation[NZ2, Float64]()), rebind[UDP](stack_allocation[NZ2, Float64]()),
-                 rebind[UDP](stack_allocation[NZ2, Float64]()), rebind[UDP](stack_allocation[NZ2, Float64]()),
-                 rebind[UDP](stack_allocation[3 * NZ2, Float64]()))
+    comptime UT = Pointer[Scalar[T], MutUntrackedOrigin]
+    var v = VCol[T](pin, pout, cmv, mov, wv, ptv, rrv,
+                    rebind[UT](stack_allocation[NZ2, Scalar[T]]()), rebind[UT](stack_allocation[NZ2, Scalar[T]]()),
+                    rebind[UT](stack_allocation[NZ2, Scalar[T]]()), rebind[UT](stack_allocation[NZ2, Scalar[T]]()),
+                    rebind[UT](stack_allocation[NZ2, Scalar[T]]()), rebind[UT](stack_allocation[NZ2, Scalar[T]]()),
+                    rebind[UT](stack_allocation[3 * NZ2, Scalar[T]]()))
 
     var garb: Float64 = 0.0
     var bin_: Float64 = 0.0
@@ -1538,8 +1689,8 @@ def vkernel(phase32: Int32, nthr: Int64, nsp32: Int32, nsrc32: Int32, nz32: Int3
         var dh1 = colf[unsafe_offset=cb + 7 * n + nzm + 4]
         if phase == 1:
             if advfirst:
-                vcellbounds(v, colf, cb, n, tsign, vsv, settle, fwfac, abs_sec, err, tab)
-                vtrislab(v, n, istart, iend, haveneg, thr, err)
+                vbounds[T](v, colf, cb, n, tsign, vsv, settle, fwfac, abs_sec, err, tab, xcb, col)
+                vtrislab[T](v, n, istart, iend, haveneg, thr, err)
                 if abs(pout[unsafe_offset=0]) > thr:
                     vset_flag(err, VE_BOTTOM)
                 bout += Float64(pout[unsafe_offset=0])
@@ -1565,9 +1716,7 @@ def vkernel(phase32: Int32, nthr: Int64, nsp32: Int32, nsrc32: Int32, nz32: Int3
             continue
         # ---------------- phase 2
         # meteo pressures p_met = a_met + b_met*ps (double), ps in the column record
-        var psd = Float64(colf[unsafe_offset=cb + 7 * n + nzm + 7])
-        for k in range(nzm + 2):
-            pmv[unsafe_offset=k] = Float32(Float64(abm[unsafe_offset=k]) + Float64(abm[unsafe_offset=nzm + 2 + k]) * psd)
+        var pmv = rebind[UP](pmc.unsafe_offset(col * (nzm + 2)))
         var vd = Float32(-1.0)
         if idep >= 0:
             vd = vdv[unsafe_offset=(col * ndep + idep) * nsrc + src]
@@ -1580,15 +1729,21 @@ def vkernel(phase32: Int32, nthr: Int64, nsp32: Int32, nsrc32: Int32, nz32: Int3
                 pout[unsafe_offset=NZ2 + lev] = ox[unsafe_offset=k]
                 pout[unsafe_offset=2 * NZ2 + lev] = oy[unsafe_offset=k]
                 mov[unsafe_offset=lev] = oz[unsafe_offset=k]
-            ddv = vdiffuse(v, pout, mov, colf, cold, cb, db, n, nzm, pmv, abs_sec, vd, cmrel, err, dbg, dbgon)
+            comptime if MODE & 1 == 0:
+                ddv = vdiffuse[T](v, pout, mov, colf, cold, cb, db, n, nzm, pmv, abs_sec, vd, cmrel, err, dbg, dbgon)
         else:
-            ddv = vdiffuse(v, pin, cmv, colf, cold, cb, db, n, nzm, pmv, abs_sec, vd, cmrel, err, dbg, dbgon)
-            vcellbounds(v, colf, cb, n, tsign, vsv, settle, fwfac, abs_sec, err, tab)
-            vtrislab(v, n, istart, iend, haveneg, thr, err)
+            comptime if MODE & 1 == 0:
+                ddv = vdiffuse[T](v, pin, cmv, colf, cold, cb, db, n, nzm, pmv, abs_sec, vd, cmrel, err, dbg, dbgon)
+            comptime if MODE & 2 == 0:
+                vbounds[T](v, colf, cb, n, tsign, vsv, settle, fwfac, abs_sec, err, tab, xcb, col)
+                vtrislab[T](v, n, istart, iend, haveneg, thr, err)
+            else:
+                for i in range(3 * NZ2):
+                    pout[unsafe_offset=i] = pin[unsafe_offset=i]
             if dbgon:
                 for i in range(n + 2):
-                    dbg[unsafe_offset=60 + i] = v.xr[unsafe_offset=i]
-                    dbg[unsafe_offset=80 + i] = v.xa[unsafe_offset=i]
+                    dbg[unsafe_offset=60 + i] = Float64(v.xr[unsafe_offset=i])
+                    dbg[unsafe_offset=80 + i] = Float64(v.xa[unsafe_offset=i])
                     dbg[unsafe_offset=100 + i] = Float64(pout[unsafe_offset=i])
                     dbg[unsafe_offset=120 + i] = Float64(mov[unsafe_offset=i])
                     dbg[unsafe_offset=220 + i] = Float64(v.w[unsafe_offset=i])
@@ -1704,6 +1859,7 @@ struct State(Movable):
     var din: DeviceBuffer[DType.float32]
     var h: HostBuffer[DType.float32]
     var off: List[Int]
+    var fast: Bool
     var verbose: Bool
     var block: Int
 
@@ -1775,6 +1931,7 @@ struct State(Movable):
         self.h = self.ctx.enqueue_create_host_buffer[DType.float32](o)
         self.ctx.synchronize()
         self.verbose = getenv("SADV_VERBOSE") == "1"
+        self.fast = getenv("SILAM_GPU_FAST") == "1"
         var b = getenv("HADV_BLOCK")
         self.block = Int(b) if b != "" else BLOCK
 
@@ -1998,35 +2155,108 @@ def run_dir(mut s: State, dirn: Int, sec: Float32, ifmom: Bool, haveneg: Bool, c
     var nl = nz * nother
     var abs_sec = abs(sec)
     var tlk = perf_counter_ns()
-    c.enqueue_function[line_kernel](
-        Int32(nl), Int32(n), wind, cm, rebind[DP](s.xrb.unsafe_ptr()), rebind[DP](s.xrf.unsafe_ptr()),
-        rebind[DP](s.xrt.unsafe_ptr()), rebind[GP](s.ptime.unsafe_ptr()), abs_sec, sec, fwfac,
-        Int32(1 if ifloop else 0), rebind[GP](s.lmax.unsafe_ptr()), rebind[DP](s.lsum.unsafe_ptr()),
-        rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
-        rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
-        rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), rebind[XP](s.gtab.unsafe_ptr()), grid_dim=(nl + 63) // 64, block_dim=64)
+    if s.fast:
+        c.enqueue_function[line_kernel[DType.float32]](
+            Int32(nl), Int32(n), wind, cm, rebind[DP](s.xrb.unsafe_ptr()), rebind[DP](s.xrf.unsafe_ptr()),
+            rebind[DP](s.xrt.unsafe_ptr()), rebind[GP](s.ptime.unsafe_ptr()), abs_sec, sec, fwfac,
+            Int32(1 if ifloop else 0), rebind[GP](s.lmax.unsafe_ptr()), rebind[DP](s.lsum.unsafe_ptr()),
+            rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
+            rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), rebind[XP](s.gtab.unsafe_ptr()), grid_dim=(nl + 63) // 64, block_dim=64)
+    else:
+        c.enqueue_function[line_kernel[DType.float64]](
+            Int32(nl), Int32(n), wind, cm, rebind[DP](s.xrb.unsafe_ptr()), rebind[DP](s.xrf.unsafe_ptr()),
+            rebind[DP](s.xrt.unsafe_ptr()), rebind[GP](s.ptime.unsafe_ptr()), abs_sec, sec, fwfac,
+            Int32(1 if ifloop else 0), rebind[GP](s.lmax.unsafe_ptr()), rebind[DP](s.lsum.unsafe_ptr()),
+            rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
+            rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), rebind[XP](s.gtab.unsafe_ptr()), grid_dim=(nl + 63) // 64, block_dim=64)
     var tl0 = perf_counter_ns()
     if s.verbose:
         c.synchronize()
         tl0 = perf_counter_ns()
         print("  dir", dirn, "line_kernel ms", Float64(tl0 - tlk) / 1.0e6)
     var nt = nss * nl
+    var nssp = nss
+    if nss >= 24 and getenv("HADV_PAD") != "0":
+        nssp = ((nss + 31) // 32) * 32
+    var ntp = nssp * nl
     var src = s.cur
     var dst = 1 - s.cur
     var maps = rebind[GP](s.maps.unsafe_ptr())
     var nm = s.nmap
-    c.enqueue_function[spec_kernel](
-        Int64(nt), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int64(sj), Int64(nss), Int64(cs),
-        maps.unsafe_offset((4 * src) * nm), maps.unsafe_offset((4 * src + a_my) * nm), maps.unsafe_offset((4 * src + a_o1) * nm),
-        maps.unsafe_offset((4 * src + 3) * nm),
-        maps.unsafe_offset((4 * dst) * nm), maps.unsafe_offset((4 * dst + a_my) * nm), maps.unsafe_offset((4 * dst + a_o1) * nm),
-        maps.unsafe_offset((4 * dst + 3) * nm),
-        rebind[DP](s.xrf.unsafe_ptr()), rebind[DP](s.xrt.unsafe_ptr()), wind, bl, br, nbl, nbr, bspl, bspr,
-        btl, btr, ione, din.unsafe_offset(s.off[H_THR]), abs_sec, sec, Int32(1 if ifmom else 0),
-        Int32(1 if haveneg else 0), cmrelax, Int32(1 if ifloop else 0), rebind[DP](s.part.unsafe_ptr()),
-        rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
-        rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
-        rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), grid_dim=(nt + s.block - 1) // s.block, block_dim=s.block)
+    if getenv("HADV_BENCH") == "1":
+        var tb1 = perf_counter_ns()
+        c.enqueue_function[spec_kernel[DType.float32, 1]](
+            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int64(sj), Int64(nss), Int64(cs),
+            maps.unsafe_offset((4 * src) * nm), maps.unsafe_offset((4 * src + a_my) * nm), maps.unsafe_offset((4 * src + a_o1) * nm),
+            maps.unsafe_offset((4 * src + 3) * nm),
+            maps.unsafe_offset((4 * dst) * nm), maps.unsafe_offset((4 * dst + a_my) * nm), maps.unsafe_offset((4 * dst + a_o1) * nm),
+            maps.unsafe_offset((4 * dst + 3) * nm),
+            rebind[DP](s.xrf.unsafe_ptr()), rebind[DP](s.xrt.unsafe_ptr()), wind, bl, br, nbl, nbr, bspl, bspr,
+            btl, btr, ione, din.unsafe_offset(s.off[H_THR]), abs_sec, sec, Int32(1 if ifmom else 0),
+            Int32(1 if haveneg else 0), cmrelax, Int32(1 if ifloop else 0), rebind[DP](s.part.unsafe_ptr()),
+            rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
+            rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), grid_dim=(ntp + s.block - 1) // s.block, block_dim=s.block)
+        c.synchronize()
+        print("  hbench dir", dirn, "prepass ms", Float64(perf_counter_ns() - tb1) / 1.0e6)
+        var tb2 = perf_counter_ns()
+        c.enqueue_function[spec_kernel[DType.float32, 2]](
+            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int64(sj), Int64(nss), Int64(cs),
+            maps.unsafe_offset((4 * src) * nm), maps.unsafe_offset((4 * src + a_my) * nm), maps.unsafe_offset((4 * src + a_o1) * nm),
+            maps.unsafe_offset((4 * src + 3) * nm),
+            maps.unsafe_offset((4 * dst) * nm), maps.unsafe_offset((4 * dst + a_my) * nm), maps.unsafe_offset((4 * dst + a_o1) * nm),
+            maps.unsafe_offset((4 * dst + 3) * nm),
+            rebind[DP](s.xrf.unsafe_ptr()), rebind[DP](s.xrt.unsafe_ptr()), wind, bl, br, nbl, nbr, bspl, bspr,
+            btl, btr, ione, din.unsafe_offset(s.off[H_THR]), abs_sec, sec, Int32(1 if ifmom else 0),
+            Int32(1 if haveneg else 0), cmrelax, Int32(1 if ifloop else 0), rebind[DP](s.part.unsafe_ptr()),
+            rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
+            rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), grid_dim=(ntp + s.block - 1) // s.block, block_dim=s.block)
+        c.synchronize()
+        print("  hbench dir", dirn, "prepass+zero_write ms", Float64(perf_counter_ns() - tb2) / 1.0e6)
+        var tb0 = perf_counter_ns()
+        c.enqueue_function[spec_kernel[DType.float32, 0]](
+            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int64(sj), Int64(nss), Int64(cs),
+            maps.unsafe_offset((4 * src) * nm), maps.unsafe_offset((4 * src + a_my) * nm), maps.unsafe_offset((4 * src + a_o1) * nm),
+            maps.unsafe_offset((4 * src + 3) * nm),
+            maps.unsafe_offset((4 * dst) * nm), maps.unsafe_offset((4 * dst + a_my) * nm), maps.unsafe_offset((4 * dst + a_o1) * nm),
+            maps.unsafe_offset((4 * dst + 3) * nm),
+            rebind[DP](s.xrf.unsafe_ptr()), rebind[DP](s.xrt.unsafe_ptr()), wind, bl, br, nbl, nbr, bspl, bspr,
+            btl, btr, ione, din.unsafe_offset(s.off[H_THR]), abs_sec, sec, Int32(1 if ifmom else 0),
+            Int32(1 if haveneg else 0), cmrelax, Int32(1 if ifloop else 0), rebind[DP](s.part.unsafe_ptr()),
+            rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
+            rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), grid_dim=(ntp + s.block - 1) // s.block, block_dim=s.block)
+        c.synchronize()
+        print("  hbench dir", dirn, "full ms", Float64(perf_counter_ns() - tb0) / 1.0e6)
+    if s.fast:
+        c.enqueue_function[spec_kernel[DType.float32]](
+            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int64(sj), Int64(nss), Int64(cs),
+            maps.unsafe_offset((4 * src) * nm), maps.unsafe_offset((4 * src + a_my) * nm), maps.unsafe_offset((4 * src + a_o1) * nm),
+            maps.unsafe_offset((4 * src + 3) * nm),
+            maps.unsafe_offset((4 * dst) * nm), maps.unsafe_offset((4 * dst + a_my) * nm), maps.unsafe_offset((4 * dst + a_o1) * nm),
+            maps.unsafe_offset((4 * dst + 3) * nm),
+            rebind[DP](s.xrf.unsafe_ptr()), rebind[DP](s.xrt.unsafe_ptr()), wind, bl, br, nbl, nbr, bspl, bspr,
+            btl, btr, ione, din.unsafe_offset(s.off[H_THR]), abs_sec, sec, Int32(1 if ifmom else 0),
+            Int32(1 if haveneg else 0), cmrelax, Int32(1 if ifloop else 0), rebind[DP](s.part.unsafe_ptr()),
+            rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
+            rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), grid_dim=(ntp + s.block - 1) // s.block, block_dim=s.block)
+    else:
+        c.enqueue_function[spec_kernel[DType.float64]](
+            Int64(nt), Int64(ntp), Int32(nssp), Int32(nsp), Int32(nsrc), Int32(n), Int32(nother), Int64(sj), Int64(nss), Int64(cs),
+            maps.unsafe_offset((4 * src) * nm), maps.unsafe_offset((4 * src + a_my) * nm), maps.unsafe_offset((4 * src + a_o1) * nm),
+            maps.unsafe_offset((4 * src + 3) * nm),
+            maps.unsafe_offset((4 * dst) * nm), maps.unsafe_offset((4 * dst + a_my) * nm), maps.unsafe_offset((4 * dst + a_o1) * nm),
+            maps.unsafe_offset((4 * dst + 3) * nm),
+            rebind[DP](s.xrf.unsafe_ptr()), rebind[DP](s.xrt.unsafe_ptr()), wind, bl, br, nbl, nbr, bspl, bspr,
+            btl, btr, ione, din.unsafe_offset(s.off[H_THR]), abs_sec, sec, Int32(1 if ifmom else 0),
+            Int32(1 if haveneg else 0), cmrelax, Int32(1 if ifloop else 0), rebind[DP](s.part.unsafe_ptr()),
+            rebind[IP](s.err.unsafe_ptr()), rebind[IP](s.evk.unsafe_ptr()), rebind[DP](s.eva.unsafe_ptr()), rebind[DP](s.evb.unsafe_ptr()),
+            rebind[DP](s.evc.unsafe_ptr()), rebind[DP](s.evd.unsafe_ptr()),
+            rebind[DP](s.eve.unsafe_ptr()), rebind[IP](s.evo.unsafe_ptr()), grid_dim=(ntp + s.block - 1) // s.block, block_dim=s.block)
     if s.verbose:
         c.synchronize()
         print("  dir", dirn, "spec_kernel ms", Float64(perf_counter_ns() - tl0) / 1.0e6)
@@ -2084,12 +2314,18 @@ def hadv_kernel_info(hs: SP) abi("C") -> Int32:
     from max.gpu.host import Attribute
     try:
         ref s = hs[]
-        var k1 = s.ctx.compile_function[spec_kernel]()
+        var k1 = s.ctx.compile_function[spec_kernel[DType.float64]]()
         print("spec_kernel regs", k1.get_attribute(Attribute.NUM_REGS), "local bytes",
               k1.get_attribute(Attribute.LOCAL_SIZE_BYTES))
-        var k2 = s.ctx.compile_function[line_kernel]()
+        var k2 = s.ctx.compile_function[line_kernel[DType.float64]]()
         print("line_kernel regs", k2.get_attribute(Attribute.NUM_REGS), "local bytes",
               k2.get_attribute(Attribute.LOCAL_SIZE_BYTES))
+        var k3 = s.ctx.compile_function[spec_kernel[DType.float32]]()
+        print("spec_kernel f32 regs", k3.get_attribute(Attribute.NUM_REGS), "local bytes",
+              k3.get_attribute(Attribute.LOCAL_SIZE_BYTES))
+        var k4 = s.ctx.compile_function[vkernel[0, DType.float32]]()
+        print("vkernel f32 regs", k4.get_attribute(Attribute.NUM_REGS), "local bytes",
+              k4.get_attribute(Attribute.LOCAL_SIZE_BYTES))
         return 0
     except e:
         print(e)
@@ -2130,6 +2366,11 @@ struct VState(Movable):
     var ddep: DeviceBuffer[DType.float32]
     var part: DeviceBuffer[DType.float64]
     var res: DeviceBuffer[DType.float64]
+    var xcb: DeviceBuffer[DType.float64]     # [ncol][2][nz+1] column cell boundaries (from, advected)
+    var vdin: DeviceBuffer[DType.float32]    # [ncol][NVDI] deposition meteo (fast mode, GPU vd)
+    var vdc: DeviceBuffer[DType.float32]     # [ncol][NVC]
+    var vdsp: DeviceBuffer[DType.float32]    # [ndep][NVDS]
+    var pmc: DeviceBuffer[DType.float32]     # [ncol][nzm+2] meteo pressures
     var err: DeviceBuffer[DType.int32]
     var dbg: DeviceBuffer[DType.float64]
     var dbgcol: Int
@@ -2148,6 +2389,7 @@ struct VState(Movable):
     var topdir: Int32
     var ione: Int32
     var block: Int
+    var fast: Bool        # SILAM_GPU_FAST=1: float arithmetic in the column advection and diffusion
 
     def __init__(out self, s: State, nzm: Int, ngas: Int, ndep: Int, nbt: Int) raises:
         var c = s.ctx
@@ -2171,6 +2413,11 @@ struct VState(Movable):
         self.vd = c.enqueue_create_buffer[DType.float32](self.ncol * self.ndep * s.nsrc)
         self.ddep = c.enqueue_create_buffer[DType.float32](self.ncol * self.ndep * s.nsrc)
         self.part = c.enqueue_create_buffer[DType.float64](self.ngrp * NVP * nss)
+        self.xcb = c.enqueue_create_buffer[DType.float64](self.ncol * 2 * (s.nz + 1))
+        self.vdin = c.enqueue_create_buffer[DType.float32](1)
+        self.vdc = c.enqueue_create_buffer[DType.float32](1)
+        self.vdsp = c.enqueue_create_buffer[DType.float32](1)
+        self.pmc = c.enqueue_create_buffer[DType.float32](self.ncol * (nzm + 2))
         self.res = c.enqueue_create_buffer[DType.float64](NVP * nss)
         self.err = c.enqueue_create_buffer[DType.int32](NVERR)
         self.dbg = c.enqueue_create_buffer[DType.float64](256)
@@ -2197,6 +2444,9 @@ struct VState(Movable):
         self.ione = -1
         var b = getenv("VADV_BLOCK")
         self.block = Int(b) if b != "" else 64
+        self.fast = getenv("SILAM_GPU_FAST") == "1"
+        if self.fast:
+            print("GPU vertical advection: fast (float) arithmetic")
 
 
 comptime VSP = Pointer[VState, MutAnyOrigin]
@@ -2216,7 +2466,14 @@ def vadv_create(hs: SP, nzm: Int32, ngas: Int32, ndep: Int32, nbt: Int32) abi("C
         return 0
 
 
-def launch_v(mut s: State, mut v: VState, phase: Int) raises:
+def launch_v[MODE: Int = 0](mut s: State, mut v: VState, phase: Int) raises:
+    if v.fast:
+        launch_vt[MODE, DType.float32](s, v, phase)
+    else:
+        launch_vt[MODE, DType.float64](s, v, phase)
+
+
+def launch_vt[MODE: Int, T: DType](mut s: State, mut v: VState, phase: Int) raises:
     var c = s.ctx
     var nss = s.nsp * s.nsrc
     var nthr = nss * v.ngrp
@@ -2224,7 +2481,7 @@ def launch_v(mut s: State, mut v: VState, phase: Int) raises:
     var nm = s.nmap
     var si = s.cur
     var so = 1 - s.cur
-    c.enqueue_function[vkernel](
+    c.enqueue_function[vkernel[MODE, T]](
         Int32(phase), Int64(nthr), Int32(s.nsp), Int32(s.nsrc), Int32(s.nz), Int32(v.nzm), Int64(v.ncol),
         maps.unsafe_offset((4 * si) * nm), maps.unsafe_offset((4 * si + 1) * nm),
         maps.unsafe_offset((4 * si + 2) * nm), maps.unsafe_offset((4 * si + 3) * nm),
@@ -2237,7 +2494,16 @@ def launch_v(mut s: State, mut v: VState, phase: Int) raises:
         Int32(v.ngas), Int32(v.ndep), rebind[DP](v.part.unsafe_ptr()), rebind[IP](v.err.unsafe_ptr()),
         v.sec, v.tsign, v.advfirst, v.ifmom, v.haveneg, v.fwfac, v.cmrel, v.settle, v.humdep, v.defrh,
         v.topdir, v.ione, rebind[DP](v.dbg.unsafe_ptr()), Int64(v.dbgcol), Int32(v.dbgsp), rebind[XP](s.gtab.unsafe_ptr()),
+        rebind[DP](v.xcb.unsafe_ptr()), rebind[GP](v.pmc.unsafe_ptr()),
         grid_dim=(nthr + v.block - 1) // v.block, block_dim=v.block)
+
+
+def launch_vcol[T: DType](mut s: State, mut v: VState) raises:
+    s.ctx.enqueue_function[vcol_kernel[T]](
+        Int64(v.ncol), Int32(s.nsrc), Int32(s.nz), Int32(v.nzm), rebind[GP](v.colf.unsafe_ptr()),
+        rebind[GP](v.abm.unsafe_ptr()), rebind[IP](v.cv.unsafe_ptr()), v.tsign, v.fwfac, abs(v.sec),
+        rebind[IP](v.err.unsafe_ptr()), rebind[XP](s.gtab.unsafe_ptr()), rebind[DP](v.xcb.unsafe_ptr()),
+        rebind[GP](v.pmc.unsafe_ptr()), grid_dim=(v.ncol + 127) // 128, block_dim=128)
 
 
 @export
@@ -2286,6 +2552,10 @@ def vadv_phase1(hs: SP, vs: VSP, colf: GP, cold: DP, abm: GP, spi: IP, spf: GP, 
             Int64(nt), Int32(s.nsp), Int32(s.nsrc), Int32(s.nz), maps.unsafe_offset((4 * s.cur) * s.nmap),
             rebind[GP](v.spf.unsafe_ptr()), rebind[IP](v.cv.unsafe_ptr()),
             grid_dim=(nt + 255) // 256, block_dim=256)
+        if v.fast:
+            launch_vcol[DType.float32](s, v)
+        else:
+            launch_vcol[DType.float64](s, v)
         launch_v(s, v, 1)
         var t2 = perf_counter_ns()
         if s.verbose:
@@ -2304,6 +2574,42 @@ def vadv_phase1(hs: SP, vs: VSP, colf: GP, cold: DP, abm: GP, spi: IP, spf: GP, 
         return -1
 
 
+def vbench(mut s: State, mut v: VState) raises:
+    """Timing of phase-2 variants (results are overwritten by the real launch; the partials are restored)."""
+    var c = s.ctx
+    var nss = s.nsp * s.nsrc
+    var keep = c.enqueue_create_buffer[DType.float64](v.ngrp * NVP * nss)
+    var keepe = c.enqueue_create_buffer[DType.int32](NVERR)
+    c.enqueue_copy(dst_buf=keep, src_buf=v.part)
+    c.enqueue_copy(dst_buf=keepe, src_buf=v.err)
+    c.synchronize()
+    _ = vadv_kernel_info(rebind[SP](Pointer(to=s)))
+    var names = ["full", "no_diff", "no_adv", "load_store"]
+    for rep in range(2):
+        for m in range(4):
+            var t0 = perf_counter_ns()
+            if m == 0:
+                launch_v[0](s, v, 2)
+            elif m == 1:
+                launch_v[1](s, v, 2)
+            elif m == 2:
+                launch_v[2](s, v, 2)
+            else:
+                launch_v[3](s, v, 2)
+            c.synchronize()
+            if rep == 1:
+                print("  vbench", names[m], "ms", Float64(perf_counter_ns() - t0) / 1.0e6)
+    var t0 = perf_counter_ns()
+    c.enqueue_function[vreduce_kernel](
+        Int32(nss), Int64(v.ngrp), rebind[DP](v.part.unsafe_ptr()), rebind[DP](v.res.unsafe_ptr()),
+        grid_dim=(NVP * nss + 127) // 128, block_dim=128)
+    c.synchronize()
+    print("  vbench reduce ms", Float64(perf_counter_ns() - t0) / 1.0e6)
+    c.enqueue_copy(dst_buf=v.part, src_buf=keep)
+    c.enqueue_copy(dst_buf=v.err, src_buf=keepe)
+    c.synchronize()
+
+
 @export
 def vadv_phase2(hs: SP, vs: VSP, vd: GP, ddep: GP, res: DP, err: IP) abi("C") -> Int32:
     """Upload the deposition velocities (-1 = none), run phase 2 into the other map set and make it current.
@@ -2313,7 +2619,11 @@ def vadv_phase2(hs: SP, vs: VSP, vd: GP, ddep: GP, res: DP, err: IP) abi("C") ->
         ref v = vs[]
         var c = s.ctx
         var t0 = perf_counter_ns()
-        c.enqueue_copy(dst_buf=v.vd, src_ptr=vd)
+        if Int(vd) != 0:            # else: computed on the device by vadv_vd_run
+            c.enqueue_copy(dst_buf=v.vd, src_ptr=vd)
+        if getenv("VADV_BENCH") == "1":
+            vbench(s, v)
+            t0 = perf_counter_ns()
         v.ddep.enqueue_fill(0.0)
         launch_v(s, v, 2)
         var nss = s.nsp * s.nsrc
@@ -2355,11 +2665,59 @@ def vadv_phase2(hs: SP, vs: VSP, vd: GP, ddep: GP, res: DP, err: IP) abi("C") ->
 
 
 @export
+def vadv_vd_setup(hs: SP, vs: VSP, sp: GP) abi("C") -> Int32:
+    """Fast mode: allocate the deposition buffers and upload the species table [ndep][NVDS]."""
+    try:
+        ref s = hs[]
+        ref v = vs[]
+        var c = s.ctx
+        v.vdin = c.enqueue_create_buffer[DType.float32](v.ncol * NVDI)
+        v.vdc = c.enqueue_create_buffer[DType.float32](v.ncol * NVC)
+        v.vdsp = c.enqueue_create_buffer[DType.float32](v.ndep * NVDS)
+        c.enqueue_copy(dst_buf=v.vdsp, src_ptr=sp)
+        c.synchronize()
+        if s.verbose:
+            _ = hadv_kernel_info(hs)
+            _ = vadv_kernel_info(hs)
+        return 0
+    except e:
+        print("vadv_vd_setup:", e)
+        return -1
+
+
+@export
+def vadv_vd_run(hs: SP, vs: VSP, vin: GP, julian_day: Int32, tf: Int32, tsign: Float32) abi("C") -> Int32:
+    """Fast mode: Rs and vd of every (column, depositing species, source) into the device vd (after phase 1)."""
+    try:
+        ref s = hs[]
+        ref v = vs[]
+        var c = s.ctx
+        var t0 = perf_counter_ns()
+        c.enqueue_copy(dst_buf=v.vdin, src_ptr=vin)
+        c.enqueue_function[vdcol_kernel](
+            Int64(v.ncol), rebind[GP](v.vdin.unsafe_ptr()), rebind[GP](v.vdc.unsafe_ptr()), julian_day,
+            grid_dim=(v.ncol + 127) // 128, block_dim=128)
+        var nt = v.ncol * v.ndep * s.nsrc
+        c.enqueue_function[vdsp_kernel](
+            Int64(nt), Int32(s.nsrc), Int32(v.ndep), Int32(s.nz), Int32(v.ncf), rebind[GP](v.vdin.unsafe_ptr()),
+            rebind[GP](v.vdc.unsafe_ptr()), rebind[GP](v.vdsp.unsafe_ptr()), rebind[GP](v.colf.unsafe_ptr()),
+            rebind[GP](v.m1.unsafe_ptr()), rebind[GP](v.zref.unsafe_ptr()), rebind[GP](v.vd.unsafe_ptr()),
+            tf, tsign, grid_dim=(nt + 127) // 128, block_dim=128)
+        if s.verbose:
+            c.synchronize()
+            print("  vadv vd ms", Float64(perf_counter_ns() - t0) / 1.0e6)
+        return 0
+    except e:
+        print("vadv_vd_run:", e)
+        return -1
+
+
+@export
 def vadv_kernel_info(hs: SP) abi("C") -> Int32:
     from max.gpu.host import Attribute
     try:
         ref s = hs[]
-        var k1 = s.ctx.compile_function[vkernel]()
+        var k1 = s.ctx.compile_function[vkernel[0, DType.float64]]()
         print("vkernel regs", k1.get_attribute(Attribute.NUM_REGS), "local bytes",
               k1.get_attribute(Attribute.LOCAL_SIZE_BYTES))
         return 0
