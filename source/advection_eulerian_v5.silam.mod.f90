@@ -201,6 +201,10 @@ MODULE advection_eulerian_v5
   integer, dimension(:), allocatable, private, save :: vg_imet, vg_deplist, vg_depidx
   integer, private, save :: vadv_vd_state = -1     ! fast mode deposition velocities: -1 not set, 0 CPU, 1 GPU
   real, dimension(:,:), allocatable, target, private, save :: vg_vdin, vg_vdsp
+  ! Column records built on the GPU (SILAM_GPU_VFILL=0 CPU, check): -1 not set, 0 CPU, 1 GPU, 2 both and compare
+  integer, private, save :: vfill_mode = -1, vfill_tl0 = 1, vfill_ntl = 0, vfill_nvc = 1
+  real(r8k), dimension(12), private, save :: vfill_key = -1.
+  real(c_float), dimension(:), allocatable, target, private, save :: vg_cm1, vg_cmax
 
   interface
     function c_vadv_create(h, nzm, ngas, ndep, nbt) bind(C, name='vadv_create') result(v)
@@ -234,6 +238,38 @@ MODULE advection_eulerian_v5
       real(c_float), value :: tsign
       integer(c_int32_t) :: r
     end function c_vadv_vd_run
+    function c_vfill_setup(h, v, nxym, nhc, nvc, tl0, ntl, flags, hidx, hw, imet, cell, con) &
+                         & bind(C, name='vfill_setup') result(r)
+      import :: c_ptr, c_int32_t, c_int64_t
+      type(c_ptr), value :: h, v, hidx, hw, imet, cell, con
+      integer(c_int64_t), value :: nxym
+      integer(c_int32_t), value :: nhc, nvc, tl0, ntl, flags
+      integer(c_int32_t) :: r
+    end function c_vfill_setup
+    function c_vfill_put_vert(h, v, vidx, vw) bind(C, name='vfill_put_vert') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h, v, vidx, vw
+      integer(c_int32_t) :: r
+    end function c_vfill_put_vert
+    function c_vfill_put(h, v, fld, slot, lev, src) bind(C, name='vfill_put') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h, v, src
+      integer(c_int32_t), value :: fld, slot, lev
+      integer(c_int32_t) :: r
+    end function c_vfill_put
+    function c_vfill_run(h, v, abm, wp, sec, cmrel, pspres, rhmiss, cm1, cmax, bad) &
+                       & bind(C, name='vfill_run') result(r)
+      import :: c_ptr, c_int32_t, c_float
+      type(c_ptr), value :: h, v, abm, cm1, cmax, bad
+      real(c_float), value :: wp, sec, rhmiss
+      integer(c_int32_t), value :: cmrel, pspres
+      integer(c_int32_t) :: r
+    end function c_vfill_run
+    function c_vfill_get(h, v, colf, cold) bind(C, name='vfill_get') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h, v, colf, cold
+      integer(c_int32_t) :: r
+    end function c_vfill_get
     function c_hadv_create(nsp, nsrc, nz, nx, ny, nbmax) bind(C, name='hadv_create') result(h)
       import :: c_ptr, c_int32_t
       integer(c_int32_t), value :: nsp, nsrc, nz, nx, ny, nbmax
@@ -6477,6 +6513,7 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
     real, dimension(16) :: vmet
     type(Tgas_deposition_param), pointer :: DepData
     type(c_ptr) :: pvd
+    integer(c_int32_t), dimension(2), target :: fbad
 
     ifDone = .false.
     if (hadv_mode < 0) then
@@ -6640,6 +6677,22 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
     cmaxv = 0.
     nBadMet = 0
     nBadP = 0
+    if (vfill_mode < 0) then
+      call get_environment_variable('SILAM_GPU_VFILL', chEnv)
+      vfill_mode = 1                                 ! default: GPU (bit-identical to the CPU loop)
+      if (trim(chEnv) == '0') vfill_mode = 0
+      if (trim(chEnv) == 'check') vfill_mode = 2
+      if (.not. allocated(vg_cm1)) allocate(vg_cm1(ncol), vg_cmax(nz))
+      if (vfill_mode > 0) call vfill_gpu_setup(pMetBuf, pHorizInterpStruct, ifHorizInterp, stuff, leveltype, &
+                                             & ifSettlingNeeded, rh_ind, pXCellSize, pYCellSize)
+      if (error) return
+    endif
+    if (vfill_mode > 0) then
+      call vfill_gpu_refresh(pMetBuf, pDispBuf, stuff, leveltype, ifSettlingNeeded, ps_ind, z_ind, &
+                           & r_down_met_ind, temper_ind, rh_ind, w_ind, m_ind, zSize_ind, wadj_ind)
+      if (error) return
+    endif
+    if (vfill_mode /= 1) then
     !$OMP PARALLEL DEFAULT(SHARED) PRIVATE(ix, iy, icol, iLev, iTmp, indexMeteo, indexDisp, ps, p_met, z_met, pab, &
     !$OMP & wr, cm, rho, rdm, cmr, gdp, tcol, rhcol, fTmp, fTmp1, dh1, dh2, fTemper, fRelHum)
     allocate(p_met(0:nzm+1), z_met(0:nzm+1), pab(0:nz), wr(0:nz), cm(1:nz), rho(0:nz), rdm(0:nzm+1), &
@@ -6740,11 +6793,34 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
         vg_colf(7*nz+nzm+7, icol) = pXCellSize(indexDisp) * pYCellSize(indexDisp)
         vg_colf(7*nz+nzm+8, icol) = real(ps)
         vg_cold(1:nz+1, icol) = pab(0:nz)
+        vg_cm1(icol) = cm(1)
       end do
     end do
     !$OMP END DO
     deallocate(p_met, z_met, pab, wr, cm, rho, rdm, cmr, gdp, tcol, rhcol)
     !$OMP END PARALLEL
+    endif
+    if (vfill_mode > 0) then
+      ires = c_vfill_run(hadv_h, vadv_h, c_loc(vg_abm), real(weight_past, c_float), real(seconds, c_float), &
+                       & merge(1_c_int32_t, 0_c_int32_t, diffuse_cm_vert), &
+                       & merge(1_c_int32_t, 0_c_int32_t, pMetBuf%p2d(ps_ind)%present%ifReady), &
+                       & real(real_missing, c_float), merge(c_loc(vg_cm1), c_null_ptr, vfill_mode == 1), &
+                       & c_loc(vg_cmax), c_loc(fbad))
+      if (ires /= 0) then
+        call set_error('vfill_run failed', sub_name)
+        return
+      endif
+      if (fbad(2) > 0) then
+        call set_error('Dispersion layer top above the meteo top', sub_name)
+        return
+      endif
+      if (vfill_mode == 1) then
+        cmaxv(1:nz) = vg_cmax(1:nz)
+        nBadP = fbad(1)
+      else
+        call vfill_gpu_compare(nz, nzm, ncol, fbad(1), nBadP, cmaxv)
+      endif
+    endif
     if (nBadMet > 0) then
       call set_error('Bad meteo index', sub_name)
       return
@@ -6780,7 +6856,8 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
 
     call stop_count('vadv_fill')
     call start_count('vadv_phase1')
-    ires = c_vadv_phase1(hadv_h, vadv_h, c_loc(vg_colf), c_loc(vg_cold), c_loc(vg_abm), c_loc(vg_spi), &
+    ires = c_vadv_phase1(hadv_h, vadv_h, merge(c_null_ptr, c_loc(vg_colf), vfill_mode > 0), &
+                       & merge(c_null_ptr, c_loc(vg_cold), vfill_mode > 0), c_loc(vg_abm), c_loc(vg_spi), &
                        & c_loc(vg_spf), c_loc(vg_bnd), real(seconds, c_float), real(timeSign, c_float), &
                        & merge(1_c_int32_t, 0_c_int32_t, ifAdvFirst), merge(1_c_int32_t, 0_c_int32_t, ifMomIn), &
                        & merge(1_c_int32_t, 0_c_int32_t, have_negatives), real(FWfac, c_float), &
@@ -6881,7 +6958,7 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
           cosza = fu_solar_zenith_angle_cos(lon, lat, now)
           mmrv(1:nSp) = 0.
           if (indSO2 > 0) mmrv(indSO2) = sum(vg_m1(1:nSrc, icol))
-          mmrv(1:nSp) = mmrv(1:nSp) / vg_colf(nz+2, icol)
+          mmrv(1:nSp) = mmrv(1:nSp) / vg_cm1(icol)
           call get_Rs_2013(pDispFlds%species, mmrv, &
                & aer_att_surf(ix,iy), cld_att_surf(ix,iy), aer_att_0(ix,iy), cld_att_0(ix,iy), &
                & cosza, nSp, indexMeteo, weight_past, deprules, R_Surf, ifTunedRs, julian_day)
@@ -7062,5 +7139,302 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
     end do
     write(*,'(a,4i10)') 'VDIFF counts m x y z', nd
   end subroutine vadv_dump_diff
+
+
+  !************************************************************************************
+  !
+  ! Column records of the GPU vertical transport built on the GPU (SILAM_GPU_VFILL=1, check)
+  !
+  !************************************************************************************
+
+  subroutine vfill_gpu_setup(pMetBuf, pHorizInterpStruct, ifHorizInterp, stuff, leveltype, &
+                           & ifSettlingNeeded, rh_ind, pXCellSize, pYCellSize)
+    ! Static tables: meteo cell of every column, horizontal interpolation, cell sizes, layer constants
+    implicit none
+    type(Tfield_buffer), intent(in) :: pMetBuf
+    type(THorizInterpStruct), pointer :: pHorizInterpStruct
+    logical, intent(in) :: ifHorizInterp, ifSettlingNeeded
+    type(T_Galp_v5_vert_shared_stuff), pointer :: stuff
+    integer, intent(in) :: leveltype, rh_ind
+    real, dimension(:), pointer :: pXCellSize, pYCellSize
+
+    integer :: nz, nzm, nx, ny, ncol, ix, iy, icol, nhc, nvc, iflags, nBad, iTmp
+    integer(c_int32_t), dimension(:,:), allocatable, target :: hidx
+    real(c_float), dimension(:,:), allocatable, target :: hw, cell
+    real(c_float), dimension(:), allocatable, target :: con
+    integer(c_int32_t), dimension(:), allocatable, target :: imet
+    logical :: ok
+    character(len=*), parameter :: sub_name = 'vfill_gpu_setup'
+
+    nz = nz_dispersion
+    nzm = nz_meteo
+    nx = nx_dispersion
+    ny = ny_dispersion
+    ncol = nx*ny
+    ok = (pMetBuf%nbr_of_levels == nzm)
+    if (leveltype == layer_btw_2_height) then
+      ok = ok .and. associated(stuff%disp_layer_top_m)
+    else
+      ok = ok .and. associated(stuff%a_half_disp) .and. associated(stuff%b_half_disp)
+    endif
+    nvc = 1
+    vfill_tl0 = 1
+    vfill_ntl = 0
+    if (ifSettlingNeeded .and. ok) then
+      ok = associated(stuff%pVertInterpTop)
+      if (ok) ok = associated(stuff%pVertInterpTop%indLev) .and. associated(stuff%pVertInterpTop%weight)
+      if (ok) ok = size(stuff%pVertInterpTop%indLev, 2) == nx .and. size(stuff%pVertInterpTop%indLev, 3) == ny &
+                 & .and. size(stuff%pVertInterpTop%indLev, 4) >= nz
+      if (ok) then
+        nvc = stuff%pVertInterpTop%nCoefs
+        ! levels of T, RH kept on the device: those of the structure now, with a margin for its updates
+        vfill_tl0 = max(1, minval(stuff%pVertInterpTop%indLev(1:nvc, :, :, 1:nz)) - 3)
+        vfill_ntl = min(nzm, maxval(stuff%pVertInterpTop%indLev(1:nvc, :, :, 1:nz)) + 3) - vfill_tl0 + 1
+      endif
+    endif
+    if (ifHorizInterp) then
+      ok = ok .and. pHorizInterpStruct%nCoefs >= 1
+    endif
+    if (.not. ok) then
+      call msg_warning('GPU column fill not applicable (levels, vertical interpolation): using the CPU', sub_name)
+      vfill_mode = 0
+      return
+    endif
+    vfill_nvc = nvc
+    nhc = 1
+    if (ifHorizInterp) nhc = pHorizInterpStruct%nCoefs
+    allocate(hidx(nhc, ncol), hw(nhc, ncol), cell(ncol, 2), con(3*(nz+1)), imet(ncol))
+    nBad = 0
+    !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(ix, iy, icol, iTmp) COLLAPSE(2) REDUCTION(+:nBad)
+    do iy = 1, ny
+      do ix = 1, nx
+        icol = ix + (iy-1)*nx
+        vg_imet(icol) = fu_grid_index(nx_meteo, ix, iy, pHorizInterpStruct)
+        if (vg_imet(icol) < 1 .or. vg_imet(icol) > fs_meteo) nBad = nBad + 1
+        imet(icol) = vg_imet(icol) - 1
+        if (ifHorizInterp) then
+          do iTmp = 1, nhc
+            hidx(iTmp, icol) = pHorizInterpStruct%indX(iTmp, ix, iy) + &
+                             & (pHorizInterpStruct%indY(iTmp, ix, iy) - 1) * nx_meteo - 1
+            hw(iTmp, icol) = pHorizInterpStruct%weight(iTmp, ix, iy)
+          end do
+        else
+          hidx(1, icol) = ix + (iy-1)*nx_meteo - 1
+          hw(1, icol) = 1.
+        endif
+      end do
+    end do
+    !$OMP END PARALLEL DO
+    if (nBad > 0 .or. any(hidx < 0) .or. any(hidx >= fs_meteo)) then
+      call set_error('Bad meteo index', sub_name)
+      return
+    endif
+    cell(:, 1) = pXCellSize(1:ncol)
+    cell(:, 2) = pYCellSize(1:ncol)
+    con = 0.
+    if (leveltype == layer_btw_2_height) then
+      con(1:nz+1) = stuff%disp_layer_top_m(0:nz)
+    else
+      con(nz+2:2*nz+2) = stuff%a_half_disp(1:nz+1)
+      con(2*nz+3:3*nz+3) = stuff%b_half_disp(1:nz+1)
+    endif
+    iflags = 0
+    if (leveltype == layer_btw_2_height) iflags = iflags + 1
+    if (ifSettlingNeeded) iflags = iflags + 2
+    if (ifSettlingNeeded .and. rh_ind > 0) iflags = iflags + 4
+    if (c_vfill_setup(hadv_h, vadv_h, int(fs_meteo, c_int64_t), int(nhc, c_int32_t), int(nvc, c_int32_t), &
+                    & int(vfill_tl0, c_int32_t), int(vfill_ntl, c_int32_t), int(iflags, c_int32_t), &
+                    & c_loc(hidx), c_loc(hw), c_loc(imet), c_loc(cell), c_loc(con)) /= 0) then
+      call msg_warning('GPU column fill could not be set up (GPU memory?): using the CPU', sub_name)
+      vfill_mode = 0
+      return
+    endif
+    vfill_key = -1.
+    call msg('GPU column fill, mode, horizontal and vertical coefficients, T levels from, number:', &
+           & (/vfill_mode, nhc, nvc, vfill_tl0, vfill_ntl/))
+  end subroutine vfill_gpu_setup
+
+
+  !************************************************************************************
+
+  subroutine vfill_gpu_refresh(pMetBuf, pDispBuf, stuff, leveltype, ifSettlingNeeded, ps_ind, z_ind, &
+                             & r_down_met_ind, temper_ind, rh_ind, w_ind, m_ind, zSize_ind, wadj_ind)
+    ! Past and future fields uploaded when the buffers move on; per-step fields every time
+    implicit none
+    type(Tfield_buffer), intent(in) :: pMetBuf, pDispBuf
+    type(T_Galp_v5_vert_shared_stuff), pointer :: stuff
+    integer, intent(in) :: leveltype, ps_ind, z_ind, r_down_met_ind, temper_ind, rh_ind, w_ind, m_ind, &
+                         & zSize_ind, wadj_ind
+    logical, intent(in) :: ifSettlingNeeded
+
+    real(r8k), dimension(12) :: key
+    integer :: nz, nzm, nx, ny, ncol, iLev, iSlot, ires, ix, iy, icol, iTmp, nvc
+    integer(c_int32_t), dimension(:,:,:), allocatable, target :: vidx
+    real(c_float), dimension(:,:,:), allocatable, target :: vw
+    type(field_3d_data_ptr), pointer :: f3
+    character(len=*), parameter :: sub_name = 'vfill_gpu_refresh'
+
+    nz = nz_dispersion
+    nzm = nz_meteo
+    nx = nx_dispersion
+    ny = ny_dispersion
+    ncol = nx*ny
+    nvc = vfill_nvc
+    key = 0.
+    key(1) = silja_time_to_real8(pMetBuf%time_past)
+    key(2) = silja_time_to_real8(pMetBuf%time_future)
+    key(3) = silja_time_to_real8(pDispBuf%time_past)
+    key(4) = silja_time_to_real8(pDispBuf%time_future)
+    key(5) = real(transfer(c_loc(pMetBuf%p4d(r_down_met_ind)%past%p2d(1)%ptr(1)), 0_c_intptr_t), r8k)
+    key(6) = real(transfer(c_loc(pMetBuf%p4d(r_down_met_ind)%future%p2d(1)%ptr(1)), 0_c_intptr_t), r8k)
+    key(7) = real(transfer(c_loc(pDispBuf%p4d(m_ind)%past%p2d(1)%ptr(1)), 0_c_intptr_t), r8k)
+    key(8) = real(transfer(c_loc(pDispBuf%p4d(m_ind)%future%p2d(1)%ptr(1)), 0_c_intptr_t), r8k)
+    key(9) = real(transfer(c_loc(pMetBuf%p2d(ps_ind)%past%ptr(1)), 0_c_intptr_t), r8k)
+    key(10) = real(transfer(c_loc(pMetBuf%p2d(ps_ind)%future%ptr(1)), 0_c_intptr_t), r8k)
+    if (vfill_ntl > 0) key(11) = silja_time_to_real8(stuff%pVertInterpTop%lastCoefUpdate)
+    ires = 0
+    if (any(key /= vfill_key)) then
+      call msg('GPU column fill: uploading the past and future fields')
+      do iSlot = 0, 1
+        ires = ires + c_vfill_put(hadv_h, vadv_h, 0_c_int32_t, int(iSlot, c_int32_t), 1_c_int32_t, &
+                         & c_loc(fu_slot2d(pMetBuf%p2d(ps_ind), iSlot)))
+        do iLev = 1, nzm
+          if (leveltype == layer_btw_2_height) &
+             & ires = ires + c_vfill_put(hadv_h, vadv_h, 1_c_int32_t, int(iSlot, c_int32_t), int(iLev, c_int32_t), &
+                                      & c_loc(fu_slot3d(pMetBuf%p4d(z_ind), iSlot, iLev)))
+          ires = ires + c_vfill_put(hadv_h, vadv_h, 2_c_int32_t, int(iSlot, c_int32_t), int(iLev, c_int32_t), &
+                                 & c_loc(fu_slot3d(pMetBuf%p4d(r_down_met_ind), iSlot, iLev)))
+        end do
+        do iLev = vfill_tl0, vfill_tl0 + vfill_ntl - 1
+          ires = ires + c_vfill_put(hadv_h, vadv_h, 3_c_int32_t, int(iSlot, c_int32_t), int(iLev, c_int32_t), &
+                                 & c_loc(fu_slot3d(pMetBuf%p4d(temper_ind), iSlot, iLev)))
+          if (rh_ind > 0) &
+             & ires = ires + c_vfill_put(hadv_h, vadv_h, 4_c_int32_t, int(iSlot, c_int32_t), int(iLev, c_int32_t), &
+                                      & c_loc(fu_slot3d(pMetBuf%p4d(rh_ind), iSlot, iLev)))
+        end do
+        do iLev = 1, nz
+          ires = ires + c_vfill_put(hadv_h, vadv_h, 6_c_int32_t, int(iSlot, c_int32_t), int(iLev, c_int32_t), &
+                                 & c_loc(fu_slot3d(pDispBuf%p4d(w_ind), iSlot, iLev)))
+          ires = ires + c_vfill_put(hadv_h, vadv_h, 7_c_int32_t, int(iSlot, c_int32_t), int(iLev, c_int32_t), &
+                                 & c_loc(fu_slot3d(pDispBuf%p4d(m_ind), iSlot, iLev)))
+          ires = ires + c_vfill_put(hadv_h, vadv_h, 8_c_int32_t, int(iSlot, c_int32_t), int(iLev, c_int32_t), &
+                                 & c_loc(fu_slot3d(pDispBuf%p4d(zSize_ind), iSlot, iLev)))
+        end do
+      end do
+      if (vfill_ntl > 0 .and. key(11) /= vfill_key(11)) then
+        allocate(vidx(nvc, ncol, nz), vw(nvc, ncol, nz))
+        !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(ix, iy, icol, iLev, iTmp) COLLAPSE(2)
+        do iy = 1, ny
+          do ix = 1, nx
+            icol = ix + (iy-1)*nx
+            do iLev = 1, nz
+              do iTmp = 1, nvc
+                vidx(iTmp, icol, iLev) = stuff%pVertInterpTop%indLev(iTmp, ix, iy, iLev)
+                vw(iTmp, icol, iLev) = stuff%pVertInterpTop%weight(iTmp, ix, iy, iLev)
+              end do
+            end do
+          end do
+        end do
+        !$OMP END PARALLEL DO
+        if (minval(vidx) < vfill_tl0 .or. maxval(vidx) > vfill_tl0 + vfill_ntl - 1) then
+          call msg_warning('Vertical interpolation moved out of the GPU T levels: CPU column fill from now on', &
+                         & sub_name)
+          vfill_mode = 0
+          return
+        endif
+        ires = ires + c_vfill_put_vert(hadv_h, vadv_h, c_loc(vidx), c_loc(vw))
+      endif
+      vfill_key = key
+    endif
+    do iLev = 1, nz
+      ires = ires + c_vfill_put(hadv_h, vadv_h, 9_c_int32_t, 0_c_int32_t, int(iLev, c_int32_t), &
+                             & c_loc(pDispBuf%p4d(wadj_ind)%present%p2d(iLev)%ptr(1)))
+    end do
+    if (pMetBuf%p2d(ps_ind)%present%ifReady) &
+       & ires = ires + c_vfill_put(hadv_h, vadv_h, 5_c_int32_t, 0_c_int32_t, 1_c_int32_t, &
+                                & c_loc(pMetBuf%p2d(ps_ind)%present%ptr(1)))
+    if (ires /= 0) call set_error('GPU column fill upload failed', sub_name)
+
+  contains
+
+    function fu_slot2d(f2, iSlot) result(p)
+      type(field_2d_data_ptr), intent(in) :: f2
+      integer, intent(in) :: iSlot
+      real, pointer :: p
+      if (iSlot == 0) then
+        p => f2%past%ptr(1)
+      else
+        p => f2%future%ptr(1)
+      endif
+    end function fu_slot2d
+
+    function fu_slot3d(f4, iSlot, iLev) result(p)
+      type(field_4d_data_ptr), intent(in) :: f4
+      integer, intent(in) :: iSlot, iLev
+      real, pointer :: p
+      if (iSlot == 0) then
+        p => f4%past%p2d(iLev)%ptr(1)
+      else
+        p => f4%future%p2d(iLev)%ptr(1)
+      endif
+    end function fu_slot3d
+
+  end subroutine vfill_gpu_refresh
+
+
+  !************************************************************************************
+
+  subroutine vfill_gpu_compare(nz, nzm, ncol, nBadGPU, nBadP, cmaxv)
+    ! Check mode: the device column records against those of the CPU loop (vg_colf, vg_cold)
+    implicit none
+    integer, intent(in) :: nz, nzm, ncol, nBadGPU, nBadP
+    real, dimension(:), intent(in) :: cmaxv
+
+    real(c_float), dimension(:,:), allocatable, target :: gf
+    real(c_double), dimension(:,:), allocatable, target :: gd
+    integer, dimension(13) :: i0, i1, nDiff
+    real, dimension(13) :: dMax
+    character(len=5), dimension(13), parameter :: chNm = (/'W    ', 'CM   ', 'RHO  ', 'GDP  ', 'CMR  ', 'T    ', &
+                                                         & 'RH   ', 'RD   ', 'DH1  ', 'DH2  ', 'AREA ', 'PS   ', &
+                                                         & 'PAB  '/)
+    integer :: k, icol, i
+    real :: a, b
+
+    allocate(gf(size(vg_colf, 1), ncol), gd(nz+1, ncol))
+    if (c_vfill_get(hadv_h, vadv_h, c_loc(gf), c_loc(gd)) /= 0) then
+      call set_error('vfill_get failed', 'vfill_gpu_compare')
+      return
+    endif
+    i0 = (/1, nz+2, 2*nz+2, 3*nz+3, 4*nz+3, 5*nz+3, 6*nz+3, 7*nz+3, 7*nz+nzm+5, 7*nz+nzm+6, 7*nz+nzm+7, &
+         & 7*nz+nzm+8, 1/)
+    i1 = (/nz+1, 2*nz+1, 3*nz+2, 4*nz+2, 5*nz+2, 6*nz+2, 7*nz+2, 7*nz+nzm+4, 7*nz+nzm+5, 7*nz+nzm+6, &
+         & 7*nz+nzm+7, 7*nz+nzm+8, nz+1/)
+    nDiff = 0
+    dMax = 0.
+    do icol = 1, ncol
+      do k = 1, 12
+        do i = i0(k), i1(k)
+          a = vg_colf(i, icol)
+          b = gf(i, icol)
+          if (a /= b) then
+            nDiff(k) = nDiff(k) + 1
+            dMax(k) = max(dMax(k), abs(a-b) / max(abs(a), abs(b), 1e-30))
+          endif
+        end do
+      end do
+      do i = 1, nz+1
+        if (vg_cold(i, icol) /= gd(i, icol)) then
+          nDiff(13) = nDiff(13) + 1
+          dMax(13) = max(dMax(13), real(abs(vg_cold(i, icol) - gd(i, icol)) / abs(vg_cold(i, icol))))
+        endif
+      end do
+    end do
+    do k = 1, 13
+      call msg('GPU column fill check ' // chNm(k) // ' differing values, max relative difference:', &
+             & nDiff(k), dMax(k))
+    end do
+    call msg('GPU column fill check: bad pressure columns CPU, GPU:', nBadP, nBadGPU)
+    call msg('GPU column fill check: max Courant CPU, GPU:', maxval(cmaxv), maxval(vg_cmax))
+  end subroutine vfill_gpu_compare
 
 END MODULE advection_eulerian_v5
