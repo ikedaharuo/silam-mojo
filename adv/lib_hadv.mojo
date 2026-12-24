@@ -19,7 +19,7 @@ from max.gpu.sync import syncwarp
 from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group, async_copy_wait_all
 from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer, Attribute
 from std.ffi import OwnedDLHandle
-from adv.fmath import cbrtf_glibc, expf_glibc, fsqrt, exp_glibc, log_glibc, XP
+from adv.fmath import cbrtf_glibc, expf_glibc, fsqrt, exp_glibc, log_glibc, XP, _f
 from adv.glibc_tables import EXP_TAB, LOG_TAB, GLIBC_TAB_N
 from chem.lib_cbm5_soa import (cb5_nvar, cb5_nphoto, cb5_create, cb5_set_params, cb5_host_ptr,
                                cb5_run_pinned, cb5_create_with, State as CB5State, SP as CB5SP,
@@ -28,6 +28,7 @@ from chem.lib_cbm5_soa import (cb5_nvar, cb5_nphoto, cb5_create, cb5_set_params,
 from adv.chemcol import pass1_kernel, pass2_kernel, ocd_kernel, NERRC
 from adv.vdep import vdcol_kernel, vdsp_kernel, NVDI, NVDS, NVC
 from adv.cmet import cmet_kernel
+from adv.emisnat import sslt_kernel, dms_kernel, sno_kernel, bvoc_kernel, wbd_kernel, nat_blend_kernel, NAT_ERR_WIND, NAT_ERR_Z, NAT_ERR_SALINITY, NAT_ERR_DMS, NAT_ERR_BVOC
 from adv.vfill import vfill_kernel, U32P, VF_HEIGHT, VF_SETTLE, VF_RH, VF_CMREL, VF_PSPRES
 
 comptime GP = Pointer[Float32, MutAnyOrigin]
@@ -3330,7 +3331,8 @@ def emis_kernel(nthr: Int64, nz32: Int32, nsp32: Int32, nspe32: Int32, mon32: In
                 srci: IP, srcf: GP, srclev: GP, dsci: IP, dsct: GP, dspi: IP, dspf: GP,
                 refstart: IP, refsp: IP, reffr: GP,
                 srcs: IP, dscm: GP, tzs: IP, tday: GP, othstart: IP, othsp: IP, othv: GP,
-                mm: GP, mx: GP, my: GP, mz: GP, part: DP):
+                mm: GP, mx: GP, my: GP, mz: GP, part: DP,
+                nnat: Int32, ninfo: IP, nslotsp: IP, natv: GP, natf: IP, ncolm32: Int32):
     var tid = Int(global_idx.x)
     var t = Int(thread_idx.x)
     var nz = Int(nz32)
@@ -3406,6 +3408,33 @@ def emis_kernel(nthr: Int64, nz32: Int32, nsp32: Int32, nspe32: Int32, mon32: In
             acc[4 * sp + 1] = acc[4 * sp + 1] + othv[unsafe_offset=4 * o + 1]
             acc[4 * sp + 2] = acc[4 * sp + 2] + othv[unsafe_offset=4 * o + 2]
             acc[4 * sp + 3] = acc[4 * sp + 3] + othv[unsafe_offset=4 * o + 3]
+        # natural sources computed on the device (adv/emisnat.mojo), in the CPU source order
+        var ncolm = Int(ncolm32)
+        for ns in range(Int(nnat)):
+            var nlv = Int(ninfo[unsafe_offset=NAT_INFO * ns + 2])
+            if L >= nlv:
+                continue
+            if ((Int(ninfo[unsafe_offset=NAT_INFO * ns + 3]) >> L) & 1) == 0:
+                continue                                   # nothing for this dispersion layer
+            if natf[unsafe_offset=ns * ncolm + col] == 0:
+                continue
+            var q0 = Int(ninfo[unsafe_offset=NAT_INFO * ns])
+            var off = Int(ninfo[unsafe_offset=NAT_INFO * ns + 4])
+            var nst = ncolm * nlv
+            for q in range(Int(ninfo[unsafe_offset=NAT_INFO * ns + 1])):
+                var sp = Int(nslotsp[unsafe_offset=q0 + q])
+                var b = off + (q * 4 * ncolm + col) * nlv + L
+                var vm = natv[unsafe_offset=b]
+                var vx = natv[unsafe_offset=b + nst]
+                var vy = natv[unsafe_offset=b + 2 * nst]
+                var vz = natv[unsafe_offset=b + 3 * nst]
+                if vm == 0.0 and vx == 0.0 and vy == 0.0 and vz == 0.0:
+                    continue                               # as the packing of mapEmis skips it
+                acc[4 * sp] = acc[4 * sp] + vm
+                fmi[sp] = fmi[sp] + Float64(vm)
+                acc[4 * sp + 1] = acc[4 * sp + 1] + vx
+                acc[4 * sp + 2] = acc[4 * sp + 2] + vy
+                acc[4 * sp + 3] = acc[4 * sp + 3] + vz
         # emis2transpMap_Euler_speciesMmt (one source)
         var nsp = Int(nsp32)
         var base = nsp * (L + nz * col)
@@ -3544,7 +3573,7 @@ def emis_create(hs: SP, nent: Int64, nval: Int64, nsrc: Int32, ndescr: Int32, nd
 
 @export
 def emis_run(hs: SP, es: ESP, mon: Int32, srcs: IP, dscm: GP, tzs: IP, tday: GP,
-             noth: Int64, othstart: IP, othsp: IP, othv: GP, fmi: DP) abi("C") -> Int32:
+             noth: Int64, othstart: IP, othsp: IP, othv: GP, fmi: DP, nsh: NSP) abi("C") -> Int32:
     """One emission step into the current map set. srcs[3*nsrc] = (active, hour0, weekday0),
     dscm[ndescr] = fMassTimeCommon, tzs[2*ntz] = (hour0, weekday0) per time zone, tday[ncol] =
     daily mean 2 m temperature, other sources: othstart[nthr+1] (per column*nz+level), othsp, othv
@@ -3553,6 +3582,8 @@ def emis_run(hs: SP, es: ESP, mon: Int32, srcs: IP, dscm: GP, tzs: IP, tday: GP,
         ref s = hs[]
         ref e = es[]
         var c = s.ctx
+        if s.verbose:
+            c.synchronize()
         var t0 = perf_counter_ns()
         var ncol = s.nx * s.ny
         if e.nsrc > 0:
@@ -3574,6 +3605,20 @@ def emis_run(hs: SP, es: ESP, mon: Int32, srcs: IP, dscm: GP, tzs: IP, tday: GP,
         var maps = rebind[GP](s.maps.unsafe_ptr())
         var nm = s.nmap
         var k = 4 * s.cur
+        var nnat = 0
+        var ninfo = rebind[IP](e.srcs.unsafe_ptr())
+        var nslotsp = ninfo
+        var natv = rebind[GP](e.dscm.unsafe_ptr())
+        var natf = ninfo
+        var ncolm = 0
+        if Int(nsh) != 0:
+            ref n = nsh[]
+            nnat = n.nsrc
+            ninfo = rebind[IP](n.info.unsafe_ptr())
+            nslotsp = rebind[IP](n.slotsp.unsafe_ptr())
+            natv = rebind[GP](n.val.unsafe_ptr())
+            natf = rebind[IP](n.flag.unsafe_ptr())
+            ncolm = n.ncol
         c.enqueue_function[emis_kernel](
             Int64(e.nthr), Int32(s.nz), Int32(s.nsp), Int32(e.nspe), mon,
             rebind[IP](e.colstart.unsafe_ptr()), rebind[IP](e.entsrc.unsafe_ptr()), rebind[IP](e.entval.unsafe_ptr()),
@@ -3586,18 +3631,593 @@ def emis_run(hs: SP, es: ESP, mon: Int32, srcs: IP, dscm: GP, tzs: IP, tday: GP,
             rebind[IP](e.othsp.unsafe_ptr()), rebind[GP](e.othv.unsafe_ptr()),
             maps.unsafe_offset(k * nm), maps.unsafe_offset((k + 1) * nm), maps.unsafe_offset((k + 2) * nm),
             maps.unsafe_offset((k + 3) * nm), rebind[DP](e.part.unsafe_ptr()),
+            Int32(nnat), ninfo, nslotsp, natv, natf, Int32(ncolm),
             grid_dim=e.nblk, block_dim=EBLOCK)
+        if s.verbose:
+            c.synchronize()
+            print("emis_kernel ms (with uploads)", Float64(perf_counter_ns() - t0) / 1.0e6, "nthr", e.nthr,
+                  "nspe", e.nspe, "nblk", e.nblk)
         c.enqueue_function[emis_sum_kernel](Int32(e.nblk), Int32(e.nspe), rebind[DP](e.part.unsafe_ptr()),
                                             rebind[DP](e.fmi.unsafe_ptr()), grid_dim=1, block_dim=NSPE_MAX)
         c.enqueue_copy(dst_ptr=fmi, src_buf=e.fmi.create_sub_buffer[DType.float64](0, e.nspe))
+        var ner = 0
+        if Int(nsh) != 0:
+            ref n = nsh[]
+            c.enqueue_copy(dst_ptr=n.herr.unsafe_ptr(), src_buf=n.err)
+            n.err.enqueue_fill(0)
+            c.synchronize()
+            ner = Int(n.herr[0])
         c.synchronize()
         if s.verbose:
             print("emis_run ms", Float64(perf_counter_ns() - t0) / 1.0e6, "other entries", no)
+        if ner != 0:
+            if ner == NAT_ERR_WIND:
+                print("emis_run: natural source: very strong wind (fu_effective_wind_pwr_gust)")
+            elif ner == NAT_ERR_Z:
+                print("emis_run: natural source: very high z/z0 (fu_effective_wind_pwr_gust)")
+            elif ner == NAT_ERR_SALINITY:
+                print("emis_run: sea salt: strange salinity")
+            elif ner == NAT_ERR_DMS:
+                print("emis_run: DMS: bad cnc_dms or fract_water")
+            elif ner == NAT_ERR_BVOC:
+                print("emis_run: bio VOC: negative isoprene or monoterpene emission")
+            else:
+                print("emis_run: natural source error", ner)
+            return 2
         return 0
     except e:
         print("emis_run:", e)
         return 1
 
+
+
+# =============================================================================================
+# Natural sources on the device (adv/emisnat.mojo). Each source owns consecutive slots (one per
+# emission species it emits); its kernel writes the 4 values of every slot and level of a column
+# that emits (flag) and emis_kernel adds them. info per source: slot0, nslot, nlev, level bits.
+# =============================================================================================
+comptime NAT_SRC_MAX = 8
+comptime NAT_INFO = 5           # per source: slot0, nslot, nlev, level bits, value offset
+comptime NAT_MET = 19           # meteo field slots: sea salt 0..3, DMS 4..5, soil NO 6..10, bio VOC 11..13,
+                                # wind-blown dust 14..18
+comptime NAT_DSP = 4            # dispersion-grid field slots: soil NO 0, bio VOC 1, wind-blown dust 2
+
+
+struct NState(Movable):
+    var ncol: Int
+    var nmet: Int
+    var ncoef: Int
+    var nval: Int
+    var nsrc: Int
+    var nslot: Int
+    var hinfo: List[Int32]
+    var hslotsp: List[Int32]
+    var info: DeviceBuffer[DType.int32]
+    var slotsp: DeviceBuffer[DType.int32]
+    var val: DeviceBuffer[DType.float32]
+    var flag: DeviceBuffer[DType.int32]
+    var gidx: DeviceBuffer[DType.int32]
+    var cidx: DeviceBuffer[DType.int32]
+    var cw: DeviceBuffer[DType.float32]
+    var dx: DeviceBuffer[DType.float32]
+    var dy: DeviceBuffer[DType.float32]
+    var met: DeviceBuffer[DType.float32]
+    var tmp: DeviceBuffer[DType.float32]
+    var err: DeviceBuffer[DType.int32]
+    var herr: HostBuffer[DType.int32]
+    # sea salt
+    var ss: Int
+    var ssi: List[Int]          # nsp, nlev, nt, ns, nw, nzt, spume, itfix, isfix
+    var ssh: Float32
+    var ss_levfr: DeviceBuffer[DType.float32]
+    var ss_fz: DeviceBuffer[DType.float32]
+    var ss_isnum: DeviceBuffer[DType.int32]
+    var ss_fm: DeviceBuffer[DType.float32]
+    var ss_fn: DeviceBuffer[DType.float32]
+    var ss_sm: DeviceBuffer[DType.float32]
+    var ss_sn: DeviceBuffer[DType.float32]
+    var ss_gw: DeviceBuffer[DType.float32]
+    var ss_gz: DeviceBuffer[DType.float32]
+    var ss_gv: DeviceBuffer[DType.float32]
+    var ss_mask: DeviceBuffer[DType.float32]
+    var dsp: DeviceBuffer[DType.float32]
+    # DMS
+    var dm: Int
+    var dm_nlev: Int
+    var dm_yield: Float32
+    var dm_sstmin: Float32
+    var dm_levfr: DeviceBuffer[DType.float32]
+    var dm_fz: DeviceBuffer[DType.float32]
+    var dm_map: DeviceBuffer[DType.float32]
+    var dm_wmask: DeviceBuffer[DType.float32]
+    # soil NO
+    var sn: Int
+    var sn_nsp: Int
+    var sn_nlev: Int
+    var sn_levfr: DeviceBuffer[DType.float32]
+    var sn_fz: DeviceBuffer[DType.float32]
+    # bio VOC
+    var bv: Int
+    var bv_nlev: Int
+    var bv_ifcc: Int32
+    var bv_iso: Int32
+    var bv_mono: Int32
+    var bv_fiso: Float32
+    var bv_fmono: Float32
+    var bv_levfr: DeviceBuffer[DType.float32]
+    var bv_fz: DeviceBuffer[DType.float32]
+    var bv_ef: DeviceBuffer[DType.float32]
+    # wind-blown dust
+    var wd: Int
+    var wd_nsp: Int
+    var wd_nlev: Int
+    var wd_levfr: DeviceBuffer[DType.float32]
+    var wd_fz: DeviceBuffer[DType.float32]
+    var wd_spf: DeviceBuffer[DType.float32]
+
+    def __init__(out self, c: DeviceContext, ncol: Int, nmet: Int, ncoef: Int, gidx: IP, cidx: IP,
+                 cw: GP, dx: GP, dy: GP) raises:
+        self.ncol = ncol
+        self.nmet = nmet
+        self.ncoef = ncoef
+        self.nval = 0
+        self.nsrc = 0
+        self.nslot = 0
+        self.hinfo = List[Int32]()
+        self.hslotsp = List[Int32]()
+        self.info = c.enqueue_create_buffer[DType.int32](NAT_INFO * NAT_SRC_MAX)
+        self.slotsp = c.enqueue_create_buffer[DType.int32](NSPE_MAX)
+        self.val = c.enqueue_create_buffer[DType.float32](1)
+        self.flag = c.enqueue_create_buffer[DType.int32](NAT_SRC_MAX * ncol)
+        self.gidx = _up_i(c, gidx, ncol)
+        self.cidx = _up_i(c, cidx, ncol)
+        self.cw = _up_f(c, cw, ncol if ncoef > 0 else 0)
+        self.dx = _up_f(c, dx, ncol)
+        self.dy = _up_f(c, dy, ncol)
+        self.met = c.enqueue_create_buffer[DType.float32](NAT_MET * nmet)
+        self.tmp = c.enqueue_create_buffer[DType.float32](2 * nmet)
+        self.err = c.enqueue_create_buffer[DType.int32](4)
+        self.err.enqueue_fill(0)
+        self.herr = c.enqueue_create_host_buffer[DType.int32](4)
+        self.ss = -1
+        self.ssi = List[Int]()
+        self.ssh = 0.0
+        self.ss_levfr = c.enqueue_create_buffer[DType.float32](1)
+        self.ss_fz = c.enqueue_create_buffer[DType.float32](1)
+        self.ss_isnum = c.enqueue_create_buffer[DType.int32](1)
+        self.ss_fm = c.enqueue_create_buffer[DType.float32](1)
+        self.ss_fn = c.enqueue_create_buffer[DType.float32](1)
+        self.ss_sm = c.enqueue_create_buffer[DType.float32](1)
+        self.ss_sn = c.enqueue_create_buffer[DType.float32](1)
+        self.ss_gw = c.enqueue_create_buffer[DType.float32](1)
+        self.ss_gz = c.enqueue_create_buffer[DType.float32](1)
+        self.ss_gv = c.enqueue_create_buffer[DType.float32](1)
+        self.ss_mask = c.enqueue_create_buffer[DType.float32](1)
+        self.dsp = c.enqueue_create_buffer[DType.float32](NAT_DSP * ncol)
+        self.dm = -1
+        self.dm_nlev = 0
+        self.dm_yield = 0.0
+        self.dm_sstmin = 0.0
+        self.dm_levfr = c.enqueue_create_buffer[DType.float32](1)
+        self.dm_fz = c.enqueue_create_buffer[DType.float32](1)
+        self.dm_map = c.enqueue_create_buffer[DType.float32](1)
+        self.dm_wmask = c.enqueue_create_buffer[DType.float32](1)
+        self.sn = -1
+        self.sn_nsp = 0
+        self.sn_nlev = 0
+        self.sn_levfr = c.enqueue_create_buffer[DType.float32](1)
+        self.sn_fz = c.enqueue_create_buffer[DType.float32](1)
+        self.bv = -1
+        self.bv_nlev = 0
+        self.bv_ifcc = 0
+        self.bv_iso = 0
+        self.bv_mono = 0
+        self.bv_fiso = 0.0
+        self.bv_fmono = 0.0
+        self.bv_levfr = c.enqueue_create_buffer[DType.float32](1)
+        self.bv_fz = c.enqueue_create_buffer[DType.float32](1)
+        self.bv_ef = c.enqueue_create_buffer[DType.float32](4 * ncol)
+        self.wd = -1
+        self.wd_nsp = 0
+        self.wd_nlev = 0
+        self.wd_levfr = c.enqueue_create_buffer[DType.float32](1)
+        self.wd_fz = c.enqueue_create_buffer[DType.float32](1)
+        self.wd_spf = c.enqueue_create_buffer[DType.float32](1)
+
+
+comptime NSP = Pointer[NState, MutAnyOrigin]
+
+
+def _nat_add_src(c: DeviceContext, mut n: NState, nsp: Int, slotsp: IP, nlev: Int, levfr: GP,
+                 rule: Int) raises -> Int:
+    """Registers a source: its slots and the levels it fills (rule: the source's skip test, 0
+    abs(f) < 1e-5, 1 f < 1e-5, 2 abs(f) < 1e-15, 3 f == 0, 4 abs(f) < 1e-6); returns the source index."""
+    if n.nsrc >= NAT_SRC_MAX or n.nslot + nsp > NSPE_MAX or nlev > 31:
+        raise Error("natural sources: too many sources, slots or levels")
+    var lev = 0
+    for L in range(nlev):
+        var f = levfr[unsafe_offset=L]
+        var skip: Bool
+        if rule == 0:
+            skip = abs(f) < _f(0x3727C5AC)
+        elif rule == 1:
+            skip = f < _f(0x3727C5AC)
+        elif rule == 3:
+            skip = f == Float32(0.0)
+        elif rule == 4:
+            skip = _f(0x358637BD) > abs(f)
+        else:
+            skip = abs(f) < _f(0x26901D7D)
+        if not skip:
+            lev |= 1 << L
+    n.hinfo.append(Int32(n.nslot))
+    n.hinfo.append(Int32(nsp))
+    n.hinfo.append(Int32(nlev))
+    n.hinfo.append(Int32(lev))
+    n.hinfo.append(Int32(n.nval))
+    for q in range(nsp):
+        n.hslotsp.append(slotsp[unsafe_offset=q])
+    n.nslot += nsp
+    n.nsrc += 1
+    # own value block (slot, k, col, level) after the earlier sources, whose values are kept:
+    # their kernels may already have run in this time step
+    var nv = n.nval + 4 * nsp * n.ncol * nlev
+    if n.nval + 4 * nsp * n.ncol * nlev > 2147483647:
+        raise Error("natural sources: value buffer too large")
+    var nb = c.enqueue_create_buffer[DType.float32](nv)
+    if n.nval > 0:
+        c.enqueue_copy(dst_buf=nb.create_sub_buffer[DType.float32](0, n.nval),
+                       src_buf=n.val.create_sub_buffer[DType.float32](0, n.nval))
+    n.val = nb^
+    n.nval = nv
+    c.enqueue_copy(dst_buf=n.info.create_sub_buffer[DType.int32](0, len(n.hinfo)), src_ptr=n.hinfo.unsafe_ptr())
+    c.enqueue_copy(dst_buf=n.slotsp.create_sub_buffer[DType.int32](0, len(n.hslotsp)), src_ptr=n.hslotsp.unsafe_ptr())
+    c.synchronize()
+    return n.nsrc - 1
+
+
+def _nat_met(c: DeviceContext, n: NState, slot: Int, mode: Int32, a: GP, b: GP, wp: Float32) raises:
+    """Meteo field into its slot: mode 0 the field a (present), 1 a*wp + b*(1-wp) (past, future)."""
+    var dst = n.met.create_sub_buffer[DType.float32](slot * n.nmet, n.nmet)
+    if mode == 0:
+        c.enqueue_copy(dst_buf=dst, src_ptr=a)
+    else:
+        c.enqueue_copy(dst_buf=n.tmp.create_sub_buffer[DType.float32](0, n.nmet), src_ptr=a)
+        c.enqueue_copy(dst_buf=n.tmp.create_sub_buffer[DType.float32](n.nmet, n.nmet), src_ptr=b)
+        var tp = rebind[GP](n.tmp.unsafe_ptr())
+        c.enqueue_function[nat_blend_kernel](Int64(n.nmet), tp, tp.unsafe_offset(n.nmet), wp, Float32(1.0) - wp,
+                                             rebind[GP](dst.unsafe_ptr()),
+                                             grid_dim=(n.nmet + 255) // 256, block_dim=256)
+
+
+@export
+def nat_create(hs: SP, nmet: Int64, ncoef: Int32, gidx: IP, cidx: IP, cw: GP, dx: GP,
+               dy: GP) abi("C") -> Int64:  # address; 0 = failure
+    """Common data of the natural sources: per dispersion cell the meteo cell of fu_grid_index (gidx,
+    0-based), the one-coefficient interpolation (cidx 0-based, cw; ncoef 0 = same grid) and the
+    cell sizes."""
+    try:
+        ref s = hs[]
+        if Int(ncoef) > 1:
+            print("nat_create: more than one interpolation coefficient is not supported")
+            return 0
+        var p = rebind[NSP](alloc[NState](1))
+        p.unsafe_write(NState(s.ctx, s.nx * s.ny, Int(nmet), Int(ncoef), gidx, cidx, cw, dx, dy))
+        s.ctx.synchronize()
+        return Int64(Int(p))
+    except err:
+        print("nat_create:", err)
+        return 0
+
+
+@export
+def nat_sslt_add(hs: SP, nsh: NSP, nsp: Int32, slotsp: IP, nlev: Int32, levfr: GP, fz: GP, nt: Int32,
+                 ns: Int32, fm: GP, fnb: GP, sm: GP, snb: GP, isnum: IP, spume: Int32, itfix: Int32,
+                 isfix: Int32, nw: Int32, nzt: Int32, gw: GP, gz: GP, gv: GP, mask: GP,
+                 height: Float32) abi("C") -> Int32:
+    """The sea salt source (see sslt_kernel); slotsp: 0-based emission species of its species."""
+    try:
+        ref s = hs[]
+        ref n = nsh[]
+        if n.ss >= 0:
+            print("nat_sslt_add: one sea salt source only")
+            return 1
+        var c = s.ctx
+        var k = Int(nsp)
+        n.ss = _nat_add_src(c, n, k, slotsp, Int(nlev), levfr, 0)
+        n.ssi = [k, Int(nlev), Int(nt), Int(ns), Int(nw), Int(nzt), Int(spume), Int(itfix), Int(isfix)]
+        n.ssh = height
+        n.ss_levfr = _up_f(c, levfr, Int(nlev))
+        n.ss_fz = _up_f(c, fz, Int(nlev))
+        n.ss_isnum = _up_i(c, isnum, k)
+        n.ss_fm = _up_f(c, fm, k * Int(nt) * Int(ns))
+        n.ss_fn = _up_f(c, fnb, k * Int(nt) * Int(ns))
+        n.ss_sm = _up_f(c, sm, k * Int(ns))
+        n.ss_sn = _up_f(c, snb, k * Int(ns))
+        n.ss_gw = _up_f(c, gw, Int(nw))
+        n.ss_gz = _up_f(c, gz, Int(nzt))
+        n.ss_gv = _up_f(c, gv, Int(nw) * Int(nzt))
+        n.ss_mask = _up_f(c, mask, n.ncol)
+        c.synchronize()
+        return 0
+    except err:
+        print("nat_sslt_add:", err)
+        return 1
+
+
+@export
+def nat_sslt_run(hs: SP, nsh: NSP, ts: Float32, w10a: GP, w10b: GP, w10mode: Int32, w10wp: Float32,
+                 z0a: GP, z0b: GP, z0mode: Int32, z0wp: Float32, sst: GP, sal: GP) abi("C") -> Int32:
+    """One time step of the sea salt source: meteo fields (meteo grid) and the kernel."""
+    try:
+        ref s = hs[]
+        ref n = nsh[]
+        var c = s.ctx
+        _nat_met(c, n, 0, w10mode, w10a, w10b, w10wp)
+        _nat_met(c, n, 1, z0mode, z0a, z0b, z0wp)
+        if n.ssi[7] < 1:
+            _nat_met(c, n, 2, 0, sst, sst, 1.0)
+        if n.ssi[8] < 1:
+            _nat_met(c, n, 3, 0, sal, sal, 1.0)
+        var mp = rebind[GP](n.met.unsafe_ptr())
+        var nm = n.nmet
+        c.enqueue_function[sslt_kernel](
+            Int32(n.ncol), Int32(n.ssi[1]), Int32(0), Int32(n.ssi[0]), Int32(n.ssi[1]),
+            Int32(n.ssi[2]), Int32(n.ssi[3]), Int32(n.ssi[4]), Int32(n.ssi[5]), Int32(n.ssi[6]),
+            Int32(n.ssi[7]), Int32(n.ssi[8]), Int32(n.ncoef), ts, n.ssh,
+            rebind[GP](n.ss_mask.unsafe_ptr()), rebind[GP](n.dx.unsafe_ptr()), rebind[GP](n.dy.unsafe_ptr()),
+            rebind[IP](n.gidx.unsafe_ptr()), rebind[IP](n.cidx.unsafe_ptr()), rebind[GP](n.cw.unsafe_ptr()),
+            mp, mp.unsafe_offset(nm), mp.unsafe_offset(2 * nm), mp.unsafe_offset(3 * nm),
+            rebind[GP](n.ss_levfr.unsafe_ptr()), rebind[GP](n.ss_fz.unsafe_ptr()),
+            rebind[IP](n.ss_isnum.unsafe_ptr()), rebind[GP](n.ss_fm.unsafe_ptr()),
+            rebind[GP](n.ss_fn.unsafe_ptr()), rebind[GP](n.ss_sm.unsafe_ptr()),
+            rebind[GP](n.ss_sn.unsafe_ptr()), rebind[GP](n.ss_gw.unsafe_ptr()),
+            rebind[GP](n.ss_gz.unsafe_ptr()), rebind[GP](n.ss_gv.unsafe_ptr()),
+            rebind[GP](n.val.unsafe_ptr()).unsafe_offset(Int(n.hinfo[NAT_INFO * n.ss + 4])),
+            rebind[IP](n.flag.unsafe_ptr()).unsafe_offset(n.ss * n.ncol),
+            rebind[IP](n.err.unsafe_ptr()),
+            grid_dim=(n.ncol + 127) // 128, block_dim=128)
+        return 0
+    except err:
+        print("nat_sslt_run:", err)
+        return 1
+
+
+@export
+def nat_dms_add(hs: SP, nsh: NSP, slotsp: IP, nlev: Int32, levfr: GP, fz: GP, mapd: GP, wmask: GP,
+                yld: Float32, sstmin: Float32) abi("C") -> Int32:
+    """The DMS source (dms_kernel): one emission species, map_dms(12, ncol), water_mask(ncol)."""
+    try:
+        ref s = hs[]
+        ref n = nsh[]
+        if n.dm >= 0:
+            print("nat_dms_add: one DMS source only")
+            return 1
+        var c = s.ctx
+        n.dm = _nat_add_src(c, n, 1, slotsp, Int(nlev), levfr, 1)
+        n.dm_nlev = Int(nlev)
+        n.dm_yield = yld
+        n.dm_sstmin = sstmin
+        n.dm_levfr = _up_f(c, levfr, Int(nlev))
+        n.dm_fz = _up_f(c, fz, Int(nlev))
+        n.dm_map = _up_f(c, mapd, 12 * n.ncol)
+        n.dm_wmask = _up_f(c, wmask, n.ncol)
+        c.synchronize()
+        return 0
+    except err:
+        print("nat_dms_add:", err)
+        return 1
+
+
+@export
+def nat_dms_run(hs: SP, nsh: NSP, ts: Float32, mon0: Int32, w10a: GP, w10b: GP, w10mode: Int32,
+                w10wp: Float32, ssta: GP, sstb: GP, sstmode: Int32, sstwp: Float32) abi("C") -> Int32:
+    try:
+        ref s = hs[]
+        ref n = nsh[]
+        var c = s.ctx
+        _nat_met(c, n, 4, w10mode, w10a, w10b, w10wp)
+        _nat_met(c, n, 5, sstmode, ssta, sstb, sstwp)
+        var mp = rebind[GP](n.met.unsafe_ptr())
+        var nm = n.nmet
+        c.enqueue_function[dms_kernel](
+            Int32(n.ncol), Int32(n.dm_nlev), Int32(0), Int32(n.dm_nlev), mon0, Int32(n.ncoef), ts,
+            n.dm_yield, n.dm_sstmin, rebind[GP](n.dx.unsafe_ptr()), rebind[GP](n.dy.unsafe_ptr()),
+            rebind[IP](n.cidx.unsafe_ptr()), rebind[GP](n.cw.unsafe_ptr()),
+            mp.unsafe_offset(4 * nm), mp.unsafe_offset(5 * nm), rebind[GP](n.dm_map.unsafe_ptr()),
+            rebind[GP](n.dm_wmask.unsafe_ptr()), rebind[GP](n.dm_levfr.unsafe_ptr()),
+            rebind[GP](n.dm_fz.unsafe_ptr()),
+            rebind[GP](n.val.unsafe_ptr()).unsafe_offset(Int(n.hinfo[NAT_INFO * n.dm + 4])),
+            rebind[IP](n.flag.unsafe_ptr()).unsafe_offset(n.dm * n.ncol), rebind[IP](n.err.unsafe_ptr()),
+            grid_dim=(n.ncol + 127) // 128, block_dim=128)
+        return 0
+    except err:
+        print("nat_dms_run:", err)
+        return 1
+
+
+@export
+def nat_sno_add(hs: SP, nsh: NSP, nsp: Int32, slotsp: IP, nlev: Int32, levfr: GP, fz: GP) abi("C") -> Int32:
+    """The soil NO source (sno_kernel)."""
+    try:
+        ref s = hs[]
+        ref n = nsh[]
+        if n.sn >= 0:
+            print("nat_sno_add: one soil NO source only")
+            return 1
+        var c = s.ctx
+        n.sn = _nat_add_src(c, n, Int(nsp), slotsp, Int(nlev), levfr, 2)
+        n.sn_nsp = Int(nsp)
+        n.sn_nlev = Int(nlev)
+        n.sn_levfr = _up_f(c, levfr, Int(nlev))
+        n.sn_fz = _up_f(c, fz, Int(nlev))
+        c.synchronize()
+        return 0
+    except err:
+        print("nat_sno_add:", err)
+        return 1
+
+
+@export
+def nat_sno_run(hs: SP, nsh: NSP, ts: Float32, sm: GP, snow: GP, landfr: GP, t2m: GP, rh: GP,
+                n0: GP) abi("C") -> Int32:
+    """Soil NO time step: present meteo fields (meteo grid) and the basic map n0 (dispersion grid)."""
+    try:
+        ref s = hs[]
+        ref n = nsh[]
+        var c = s.ctx
+        _nat_met(c, n, 6, 0, sm, sm, 1.0)
+        _nat_met(c, n, 7, 0, snow, snow, 1.0)
+        _nat_met(c, n, 8, 0, landfr, landfr, 1.0)
+        _nat_met(c, n, 9, 0, t2m, t2m, 1.0)
+        _nat_met(c, n, 10, 0, rh, rh, 1.0)
+        c.enqueue_copy(dst_buf=n.dsp.create_sub_buffer[DType.float32](0, n.ncol), src_ptr=n0)
+        var mp = rebind[GP](n.met.unsafe_ptr())
+        var nm = n.nmet
+        c.enqueue_function[sno_kernel](
+            Int32(n.ncol), Int32(n.sn_nlev), Int32(0), Int32(n.sn_nsp), Int32(n.sn_nlev), ts,
+            rebind[GP](n.dx.unsafe_ptr()), rebind[GP](n.dy.unsafe_ptr()), rebind[IP](n.gidx.unsafe_ptr()),
+            mp.unsafe_offset(6 * nm), mp.unsafe_offset(7 * nm), mp.unsafe_offset(8 * nm),
+            mp.unsafe_offset(9 * nm), mp.unsafe_offset(10 * nm), rebind[GP](n.dsp.unsafe_ptr()),
+            rebind[GP](n.sn_levfr.unsafe_ptr()), rebind[GP](n.sn_fz.unsafe_ptr()),
+            rebind[GP](n.val.unsafe_ptr()).unsafe_offset(Int(n.hinfo[NAT_INFO * n.sn + 4])),
+            rebind[IP](n.flag.unsafe_ptr()).unsafe_offset(n.sn * n.ncol),
+            grid_dim=(n.ncol + 127) // 128, block_dim=128)
+        return 0
+    except err:
+        print("nat_sno_run:", err)
+        return 1
+
+
+@export
+def nat_bvoc_add(hs: SP, nsh: NSP, nsp: Int32, slotsp: IP, nlev: Int32, levfr: GP, fz: GP, ifcc: Int32,
+                 hasiso: Int32, hasmono: Int32, fiso: Float32, fmono: Float32) abi("C") -> Int32:
+    """The bio VOC source (bvoc_kernel): slots isoprene (if hasiso), then monoterpene (if hasmono);
+    ifcc: SWR from the total cloud cover and the surface pressure."""
+    try:
+        ref s = hs[]
+        ref n = nsh[]
+        if n.bv >= 0:
+            print("nat_bvoc_add: one bio VOC source only")
+            return 1
+        if Int(nsp) != Int(hasiso != 0) + Int(hasmono != 0):
+            print("nat_bvoc_add: slots and species differ")
+            return 1
+        var c = s.ctx
+        n.bv = _nat_add_src(c, n, Int(nsp), slotsp, Int(nlev), levfr, 3)
+        n.bv_nlev = Int(nlev)
+        n.bv_ifcc = ifcc
+        n.bv_iso = hasiso
+        n.bv_mono = hasmono
+        n.bv_fiso = fiso
+        n.bv_fmono = fmono
+        n.bv_levfr = _up_f(c, levfr, Int(nlev))
+        n.bv_fz = _up_f(c, fz, Int(nlev))
+        c.synchronize()
+        return 0
+    except err:
+        print("nat_bvoc_add:", err)
+        return 1
+
+
+@export
+def nat_bvoc_ef(hs: SP, nsh: NSP, ef: GP) abi("C") -> Int32:
+    """The month's emission factors, (column, 4): totBiomass, isoprene, T- and T+light monoterpene."""
+    try:
+        ref s = hs[]
+        ref n = nsh[]
+        var c = s.ctx
+        c.enqueue_copy(dst_buf=n.bv_ef, src_ptr=ef)
+        c.synchronize()
+        return 0
+    except err:
+        print("nat_bvoc_ef:", err)
+        return 1
+
+
+@export
+def nat_bvoc_run(hs: SP, nsh: NSP, ts: Float32, sha: Float32, shb: Float32, t2m: GP, sw: GP, ps: GP,
+                 cosz: GP) abi("C") -> Int32:
+    """Bio VOC time step: present meteo fields (meteo grid); cosz = max(cos(zenith), 0) per column."""
+    try:
+        ref s = hs[]
+        ref n = nsh[]
+        var c = s.ctx
+        _nat_met(c, n, 11, 0, t2m, t2m, 1.0)
+        _nat_met(c, n, 12, 0, sw, sw, 1.0)
+        if n.bv_ifcc != 0:
+            _nat_met(c, n, 13, 0, ps, ps, 1.0)
+            c.enqueue_copy(dst_buf=n.dsp.create_sub_buffer[DType.float32](n.ncol, n.ncol), src_ptr=cosz)
+        var mp = rebind[GP](n.met.unsafe_ptr())
+        var nm = n.nmet
+        c.enqueue_function[bvoc_kernel](
+            Int32(n.ncol), Int32(n.bv_nlev), Int32(n.bv_nlev), ts, n.bv_ifcc, n.bv_iso, n.bv_mono,
+            n.bv_fiso, n.bv_fmono, sha, shb, rebind[IP](n.gidx.unsafe_ptr()),
+            mp.unsafe_offset(11 * nm), mp.unsafe_offset(12 * nm), mp.unsafe_offset(13 * nm),
+            rebind[GP](n.dsp.unsafe_ptr()).unsafe_offset(n.ncol), rebind[GP](n.bv_ef.unsafe_ptr()),
+            rebind[GP](n.bv_levfr.unsafe_ptr()), rebind[GP](n.bv_fz.unsafe_ptr()),
+            rebind[GP](n.val.unsafe_ptr()).unsafe_offset(Int(n.hinfo[NAT_INFO * n.bv + 4])),
+            rebind[IP](n.flag.unsafe_ptr()).unsafe_offset(n.bv * n.ncol), rebind[IP](n.err.unsafe_ptr()),
+            grid_dim=(n.ncol + 127) // 128, block_dim=128)
+        return 0
+    except err:
+        print("nat_bvoc_run:", err)
+        return 1
+
+
+@export
+def nat_wbd_add(hs: SP, nsh: NSP, nsp: Int32, slotsp: IP, nlev: Int32, levfr: GP, fz: GP, spf: GP) abi("C") -> Int32:
+    """The wind-blown dust source, SIMPLE_DUST (wbd_kernel); spf: per species the flux factor."""
+    try:
+        ref s = hs[]
+        ref n = nsh[]
+        if n.wd >= 0:
+            print("nat_wbd_add: one wind-blown dust source only")
+            return 1
+        var c = s.ctx
+        n.wd = _nat_add_src(c, n, Int(nsp), slotsp, Int(nlev), levfr, 4)
+        n.wd_nsp = Int(nsp)
+        n.wd_nlev = Int(nlev)
+        n.wd_levfr = _up_f(c, levfr, Int(nlev))
+        n.wd_fz = _up_f(c, fz, Int(nlev))
+        n.wd_spf = _up_f(c, spf, Int(nsp))
+        c.synchronize()
+        return 0
+    except err:
+        print("nat_wbd_add:", err)
+        return 1
+
+
+@export
+def nat_wbd_run(hs: SP, nsh: NSP, ts: Float32, sm: GP, w10: GP, snow: GP, lai: GP, landfr: GP,
+                e0: GP) abi("C") -> Int32:
+    """Wind-blown dust time step: present meteo fields (meteo grid), the basic map e0 (dispersion grid)."""
+    try:
+        ref s = hs[]
+        ref n = nsh[]
+        var c = s.ctx
+        _nat_met(c, n, 14, 0, sm, sm, 1.0)
+        _nat_met(c, n, 15, 0, w10, w10, 1.0)
+        _nat_met(c, n, 16, 0, snow, snow, 1.0)
+        _nat_met(c, n, 17, 0, lai, lai, 1.0)
+        _nat_met(c, n, 18, 0, landfr, landfr, 1.0)
+        c.enqueue_copy(dst_buf=n.dsp.create_sub_buffer[DType.float32](2 * n.ncol, n.ncol), src_ptr=e0)
+        var mp = rebind[GP](n.met.unsafe_ptr())
+        var nm = n.nmet
+        c.enqueue_function[wbd_kernel](
+            Int32(n.ncol), Int32(n.wd_nlev), Int32(n.wd_nlev), Int32(n.wd_nsp), ts,
+            rebind[GP](n.dx.unsafe_ptr()), rebind[GP](n.dy.unsafe_ptr()), rebind[IP](n.gidx.unsafe_ptr()),
+            mp.unsafe_offset(14 * nm), mp.unsafe_offset(15 * nm), mp.unsafe_offset(16 * nm),
+            mp.unsafe_offset(17 * nm), mp.unsafe_offset(18 * nm),
+            rebind[GP](n.dsp.unsafe_ptr()).unsafe_offset(2 * n.ncol), rebind[GP](n.wd_spf.unsafe_ptr()),
+            rebind[GP](n.wd_levfr.unsafe_ptr()), rebind[GP](n.wd_fz.unsafe_ptr()),
+            rebind[GP](n.val.unsafe_ptr()).unsafe_offset(Int(n.hinfo[NAT_INFO * n.wd + 4])),
+            rebind[IP](n.flag.unsafe_ptr()).unsafe_offset(n.wd * n.ncol),
+            grid_dim=(n.ncol + 127) // 128, block_dim=128)
+        return 0
+    except err:
+        print("nat_wbd_run:", err)
+        return 1
 
 
 # =============================================================================================
