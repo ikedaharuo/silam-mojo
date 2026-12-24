@@ -14,6 +14,7 @@ MODULE aer_dyn_simple
   public registerSpecies_4_AerDynSimple
   public AerDynSimple_input_needs
   public fu_tla_size_ADS
+  public ads_gpu_params   ! GPU column chemistry
 
   !--------------------------------------------------------------------
   !
@@ -1282,5 +1283,44 @@ MODULE aer_dyn_simple
       vMassTrn(iHNO3)  = (1. - fracconv) * vMassTrn(iNO3c_aer) + fracconv * vMassTrn(iHNO3)
     endif
   end subroutine no3_to_no3c
+
+
+  subroutine ads_gpu_params(rules, ifOk, ii, ff, eq, rhl, ssltD, isslt)
+    ! GPU column chemistry. ii = (ifso4_h2so4, iH2SO4_gas_sl, iSO4w_aer_sl, iSO4f_aer, iSO4c_aer, ifnh4no3,
+    ! iNH3, iHNO3, iNH4NO3_aer, ifso4_nh3, iNH415SO4c_aer, iNH415SO4f_aer, ifno3_to_no3c, iNO3c_aer, nSslt,
+    ! eq_nT, eq_nRH) (1-based; flags 0/1); ff = (sticking, sslt alpha, beta, DRH, dry density, M(HNO3), eq_Tmin)
+    implicit none
+    type(Tchem_rules_AerDynSimple), intent(in) :: rules
+    logical, intent(out) :: ifOk
+    integer, dimension(:), intent(out) :: ii
+    real, dimension(:), intent(out) :: ff
+    real, dimension(:), allocatable, intent(out) :: eq, rhl, ssltD
+    integer, dimension(:), allocatable, intent(out) :: isslt
+    logical :: ifAer
+    integer :: n
+    ifOk = rules%nOHaging <= 0 .and. .not. (rules%tau > 0.)
+    n = 0
+    if (associated(iSslt_aer)) n = size(iSslt_aer)
+    ii(1:17) = (/merge(1,0,ifso4_h2so4), iH2SO4_gas_sl, iSO4w_aer_sl, iSO4f_aer, iSO4c_aer, merge(1,0,ifnh4no3), &
+               & iNH3, iHNO3, iNH4NO3_aer, merge(1,0,ifso4_nh3), iNH415SO4c_aer, iNH415SO4f_aer, &
+               & merge(1,0,ifno3_to_no3c), iNO3c_aer, n, NH3_HNO3_vs_NH4NO3_eq_nT, NH3_HNO3_vs_NH4NO3_eq_nRH/)
+    ff = 0.
+    ff(1) = rules%no3_StickingCoeff
+    if (ifno3_to_no3c .and. rules%no3_StickingCoeff > 0.0) then
+      call get_wet_particle_param(fu_get_material_ptr('sslt'), ifAer, ff(5), ff(2), ff(3), ff(4))
+      if (.not. ifAer) ifOk = .false.
+      ff(5) = fu_dry_part_density(fu_get_material_ptr('sslt'))
+      ff(6) = fu_mole_mass(fu_get_material_ptr('HNO3'))
+    endif
+    ff(7) = NH3_HNO3_vs_NH4NO3_eq_Tmin
+    allocate(eq(NH3_HNO3_vs_NH4NO3_eq_nRH*NH3_HNO3_vs_NH4NO3_eq_nT), rhl(NH3_HNO3_vs_NH4NO3_eq_nRH))
+    eq = reshape(NH3_HNO3_vs_NH4NO3_eq, (/size(eq)/))
+    rhl = RHLUT
+    allocate(ssltD(max(n,1)), isslt(max(n,1)))
+    if (n > 0) then
+      ssltD(1:n) = sslt_D(1:n)
+      isslt(1:n) = iSslt_aer(1:n)
+    endif
+  end subroutine ads_gpu_params
 
 END MODULE aer_dyn_simple

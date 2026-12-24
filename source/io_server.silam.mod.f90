@@ -53,6 +53,7 @@ module io_server
   private fu_timestep_of_output
   public fu_caseNm
   public fu_ifRunDispersion
+  public fu_if_emission_in_output   ! emission intensity / flux requested in the output
   public fu_traj_set
   public get_output_quantities
   public fu_species_output_name
@@ -62,6 +63,7 @@ module io_server
   public fu_ifDryDep_cumulative
   public fu_ifWetDep_cumulative
   public align_OutDef_initial_time_with_shift
+  public fu_output_mm_lowest_only   ! GPU resident maps: the output reads only the lowest level
 
   ! Private functions
   private read_output_configuration ! Reads the file with list of requested variables
@@ -7295,6 +7297,19 @@ call msg('Found species:' + fu_species_output_name(pSpeciesData(iSpecies)))
   end function fu_ifRunDispersion
 
   !-----------------------------------------------------------------------------------------
+  logical function fu_if_emission_in_output(OutDef)
+    implicit none
+    type(silam_output_definition), intent(in) :: OutDef
+    integer :: i
+    fu_if_emission_in_output = .false.
+    if (.not. allocated(OutDef%Rules%DispOutLst%ptrItem)) return
+    do i = 1, size(OutDef%Rules%DispOutLst%ptrItem)
+      if (OutDef%Rules%DispOutLst%ptrItem(i)%quantity == emission_intensity_flag .or. &
+        & OutDef%Rules%DispOutLst%ptrItem(i)%quantity == emission_flux_flag) fu_if_emission_in_output = .true.
+    end do
+  end function fu_if_emission_in_output
+
+  !-----------------------------------------------------------------------------------------
   function fu_traj_set(OutDef) result(traj_set)
     implicit none
     type (silam_trajectory_set), pointer :: traj_set
@@ -7424,5 +7439,23 @@ call msg('Found species:' + fu_species_output_name(pSpeciesData(iSpecies)))
     call msg('')
 
   end subroutine report_output_definition
+
+
+  !*****************************************************************
+
+  logical function fu_output_mm_lowest_only(OutVars, pMap)
+    ! .true. if every output link fed by pMap uses only its lowest level (or none uses it)
+    implicit none
+    type(TOutputVariables), intent(in) :: OutVars
+    type(Tmass_map), pointer :: pMap
+    integer :: iLink
+    fu_output_mm_lowest_only = .true.
+    do iLink = 1, size(OutVars%MassMapLinks%iVerticalTreatment)
+      if (OutVars%MassMapLinks%iVerticalTreatment(iLink) == int_missing) exit
+      if (.not. associated(OutVars%MassMapLinks%pMMIn(iLink)%ptrMassMap, pMap)) cycle
+      if (OutVars%MassMapLinks%iVerticalTreatment(iLink) /= lowest_level_flag) &
+                                                  & fu_output_mm_lowest_only = .false.
+    end do
+  end function fu_output_mm_lowest_only
 
 end module io_server

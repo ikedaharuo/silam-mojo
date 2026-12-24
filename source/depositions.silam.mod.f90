@@ -33,6 +33,7 @@ module depositions
 !!!!!!!!!!!!!!!!#define DEBUG_TLA
 
   public set_deposition_rules
+  public scav_gpu_params   ! GPU column chemistry
   public init_deposition
   public add_deposition_input_needs
   public wet_deposition_input_needs
@@ -5368,6 +5369,52 @@ end function fu_settling_vel
         enddo
       enddo
   end subroutine PrintCamaera
+
+
+  subroutine scav_gpu_params(rules, species, nSp, ifOk, mode, wind, capes, spf)
+    ! GPU column chemistry, 2018 scavenging: max_scav_rate mode (0 wind, 1 cape, 2 cape and wind),
+    ! spf(6, nSp): kind (0 not scavenged, 1 gas, 2 aerosol), gas: Henry298, Henry T-dep, diffusivity;
+    ! aerosol: wet growth factor and wet density at RH 1.03, mass-mean diameter
+    implicit none
+    type(Tdeposition_rules), intent(in) :: rules
+    type(silam_species), dimension(:), intent(in) :: species
+    integer, intent(in) :: nSp
+    logical, intent(out) :: ifOk
+    integer, intent(out) :: mode
+    real, intent(out) :: wind, capes
+    real, dimension(:), allocatable, intent(out) :: spf
+    type(Tgas_deposition_param) :: DepData
+    type(TwetParticle) :: wetParticle
+    integer :: i
+    ifOk = rules%scavengingType == scav2018
+    select case(rules%max_scav_rate_depends_on)
+      case(horiz_wind)
+        mode = 0
+      case(cape)
+        mode = 1
+      case(cape_and_wind)
+        mode = 2
+      case default
+        mode = -1
+        ifOk = .false.
+    end select
+    wind = rules%max_scav_rate_wind_scaling
+    capes = rules%max_scav_rate_cape_scaling
+    allocate(spf(6*nSp))
+    spf = 0.
+    do i = 1, nSp
+      if (species(i)%mode == in_gas_phase) then
+        DepData = fu_gas_deposition_param(species(i)%material)
+        if (DepData%Henry_const_298K < 0.) cycle
+        spf(6*(i-1)+1:6*(i-1)+4) = (/1., DepData%Henry_const_298K, DepData%Henry_const_T_dep, &
+                                   & DepData%gas_molecular_diffus_in_air/)
+      else
+        wetParticle = fu_wet_particle_features(species(i)%material, 1.03)
+        spf(6*(i-1)+1:6*(i-1)+4) = (/2., wetParticle%fGrowthFactor, wetParticle%fWetParticleDensity, &
+                                   & fu_massmean_D(species(i)%mode)/)
+      endif
+    end do
+  end subroutine scav_gpu_params
 
 end module depositions
 

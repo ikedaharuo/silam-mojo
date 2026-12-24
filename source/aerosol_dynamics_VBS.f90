@@ -9,6 +9,7 @@ MODULE aer_dyn_VBS
   !
   public init_AerDynVBS
   public transform_AerDynVBS
+  public vbs_gpu_params   ! GPU column chemistry
   public set_rules_AerDynVBS
   public AerDynVBS_input_needs
 
@@ -339,5 +340,17 @@ MODULE aer_dyn_VBS
     n  = 1
     
   end function fu_tla_size_VBS
+
+
+  subroutine vbs_gpu_params(rules, itr_flat, csat, dH)
+    ! GPU column chemistry: iTr(1:2,0:4,1:2) flattened (1-based species), Csat_298(0:4), dH(0:4)
+    implicit none
+    type(Tchem_rules_AerDynVBS), intent(in) :: rules
+    integer, dimension(:), intent(out) :: itr_flat
+    real, dimension(:), intent(out) :: csat, dH
+    itr_flat(1:20) = reshape(iTr, (/20/))
+    csat(1:5) = rules%Csat_298(0:4)
+    dH(1:5) = rules%dH(0:4)
+  end subroutine vbs_gpu_params
 
 END MODULE aer_dyn_VBS

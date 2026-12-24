@@ -19,6 +19,8 @@ MODULE advection_eulerian_v5
   use ini_boundary_conditions
   use chemistry_manager
   use silam_partitioning
+  use chem_dep_cbm5_SOA, only : gpu_maps_dev
+  use, intrinsic :: iso_c_binding
 
   !$ use OMP_LIB
 
@@ -48,6 +50,15 @@ MODULE advection_eulerian_v5
   public test_advect_mass2
   public test_advect_cell
   public test_advect_mass_many
+  public adv_euler_Galp_xy_v5_gpu   ! GPU horizontal advection (silam-gpu libhadv), SILAM_GPU_ADV=1|check
+  public adv_diffusion_vertical_v5_gpu   ! GPU vertical advection/diffusion/drydep, SILAM_GPU_VADV=0 disables
+  public gpu_adv_keep_maps    ! the next GPU transport leaves the maps on the device (the following one uses them)
+  public gpu_adv_sync_maps    ! copies device-resident maps back to the host (before any CPU access)
+  public fu_gpu_adv_handle    ! the GPU transport state when the maps may stay on the device (else null)
+  public gpu_adv_put_maps_now ! copies the maps to the device now; the next GPU transport takes them there
+  public gpu_adv_flip_cm      ! flip_cm on the device maps
+  public gpu_adv_get_lowest   ! the lowest level of the device mass map to the host (the rest stays stale)
+  public fu_gpu_resident      ! the maps stay on the device across time steps (SILAM_GPU_RESIDENT=1)
 
   private init_molec_diff
   private make_molec_diffusion_passengers
@@ -155,6 +166,103 @@ MODULE advection_eulerian_v5
   real, dimension(:,:,:), allocatable  :: MPI_stuff  ! (nItems, left:right, nThreads)
   integer, dimension(:,:, :), allocatable :: nMPIsend  ! left:right, nThreads, our:their
    integer, dimension(:,:), allocatable :: maxWingUsed ! iWing, iThread
+
+  !
+  ! GPU horizontal advection (libhadv from silam-gpu). Mode from SILAM_GPU_ADV: 1 = GPU, check = CPU and GPU
+  ! every step with the differences reported (CPU result kept). Pinned host arrays are mapped once.
+  !
+  integer, private, save :: hadv_mode = -1         ! -1 not read yet, 0 off, 1 gpu, 2 check
+  type(c_ptr), private, save :: hadv_h = c_null_ptr
+  real(c_float), dimension(:), pointer, private, save :: hg_windx => null(), hg_windy => null(), &
+       & hg_cmx => null(), hg_cmy => null(), hg_bndW => null(), hg_bndE => null(), hg_bndS => null(), &
+       & hg_bndN => null(), hg_thr => null()
+  integer(c_int32_t), dimension(:), pointer, private, save :: hg_bsp => null(), hg_err => null()
+  real(c_double), dimension(:), pointer, private, save :: hg_res => null()
+  integer, parameter, private :: hadv_npart = 5, hadv_nerr = 8
+
+  !
+  ! GPU vertical advection + diffusion + dry deposition (same library). SILAM_GPU_VADV=0 disables it.
+  ! Column records are packed here (pageable arrays, kept between steps).
+  !
+  integer, private, save :: vadv_mode = -1         ! -1 not read yet, 0 off, 1 on
+  integer, private, save :: gpu_resident_state = -1   ! SILAM_GPU_RESIDENT: -1 not read, 0 off, 1 on
+  logical, private, save :: gpu_keep_req = .false.   ! the next GPU transport does not copy the maps back
+  integer, private, save :: vdbg(3) = -2           ! VADV_DEBUG='sp ix iy': column dump of the CPU vertical
+  type(c_ptr), private, save :: vadv_h = c_null_ptr
+  integer, private, save :: vadv_ndep = 0, vadv_nbt = 1
+  integer, parameter, private :: vadv_nspi = 5, vadv_nspf = 6, vadv_nvp = 5, vadv_nerr = 14
+  real(c_float), dimension(:,:), allocatable, target, private, save :: vg_colf, vg_m1, vg_bnd, vg_spf
+  real(c_float), dimension(:,:,:), allocatable, target, private, save :: vg_zref, vg_vd, vg_ddep
+  real(c_float), dimension(:), allocatable, target, private, save :: vg_abm
+  real(c_double), dimension(:,:), allocatable, target, private, save :: vg_cold
+  real(c_double), dimension(:,:,:), allocatable, target, private, save :: vg_res
+  integer(c_int32_t), dimension(:,:), allocatable, target, private, save :: vg_spi, vg_cv
+  integer(c_int32_t), dimension(:), allocatable, target, private, save :: vg_err
+  integer, dimension(:), allocatable, private, save :: vg_imet, vg_deplist, vg_depidx
+
+  interface
+    function c_vadv_create(h, nzm, ngas, ndep, nbt) bind(C, name='vadv_create') result(v)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h
+      integer(c_int32_t), value :: nzm, ngas, ndep, nbt
+      type(c_ptr) :: v
+    end function c_vadv_create
+    function c_vadv_phase1(h, v, colf, cold, abm, spi, spf, bnd, sec, tsign, advfirst, ifmom, haveneg, fwfac, &
+                         & cmrel, settle, humdep, defrh, topdir, ione, m1, zref, cv) bind(C, name='vadv_phase1') result(r)
+      import :: c_ptr, c_int32_t, c_float
+      type(c_ptr), value :: h, v, colf, cold, abm, spi, spf, bnd, m1, zref, cv
+      real(c_float), value :: sec, tsign, fwfac, defrh
+      integer(c_int32_t), value :: advfirst, ifmom, haveneg, cmrel, settle, humdep, topdir, ione
+      integer(c_int32_t) :: r
+    end function c_vadv_phase1
+    function c_vadv_phase2(h, v, vd, ddep, res, err) bind(C, name='vadv_phase2') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h, v, vd, ddep, res, err
+      integer(c_int32_t) :: r
+    end function c_vadv_phase2
+    function c_hadv_create(nsp, nsrc, nz, nx, ny, nbmax) bind(C, name='hadv_create') result(h)
+      import :: c_ptr, c_int32_t
+      integer(c_int32_t), value :: nsp, nsrc, nz, nx, ny, nbmax
+      type(c_ptr) :: h
+    end function c_hadv_create
+    function c_hadv_host_ptr(h, which) bind(C, name='hadv_host_ptr') result(p)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h
+      integer(c_int32_t), value :: which
+      type(c_ptr) :: p
+    end function c_hadv_host_ptr
+    function c_hadv_put_maps(h, m, mx, my, mz) bind(C, name='hadv_put_maps') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h, m, mx, my, mz
+      integer(c_int32_t) :: r
+    end function c_hadv_put_maps
+    function c_hadv_get_maps(h, m, mx, my, mz) bind(C, name='hadv_get_maps') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h, m, mx, my, mz
+      integer(c_int32_t) :: r
+    end function c_hadv_get_maps
+    function c_hadv_flip_cm(h, hn) bind(C, name='hadv_flip_cm') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h
+      integer(c_int32_t), value :: hn
+      integer(c_int32_t) :: r
+    end function c_hadv_flip_cm
+    function c_hadv_get_level(h, lev, dst) bind(C, name='hadv_get_level') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: h, dst
+      integer(c_int32_t), value :: lev
+      integer(c_int32_t) :: r
+    end function c_hadv_get_level
+    function c_hadv_run_xy(h, sec, ifxfirst, ifmom, haveneg, cmrelax, fwfac, btw, bte, bts, btn, &
+                         & nbw, nbe, nbs, nbn, ione, loopx, loopy) bind(C, name='hadv_run_xy') result(r)
+      import :: c_ptr, c_int32_t, c_float
+      type(c_ptr), value :: h
+      real(c_float), value :: sec, cmrelax, fwfac
+      integer(c_int32_t), value :: ifxfirst, ifmom, haveneg, btw, bte, bts, btn, nbw, nbe, nbs, nbn, &
+                                 & ione, loopx, loopy
+      integer(c_int32_t) :: r
+    end function c_hadv_run_xy
+  end interface
 
 CONTAINS
 
@@ -2152,6 +2260,7 @@ nPass = 0
     integer :: bark_count, total_bark
     logical, dimension(2) :: ifPoles
     integer :: spthread = int_missing ! Thread made souh pole advection, saved for reporting
+    character(len=64) :: chDbg
     integer :: julian_day
 
     logical :: ifSettlingNeeded, ifTunedRs
@@ -2250,6 +2359,11 @@ nPass = 0
 
     !if(error)return
     julian_day = fu_julian_date(now)
+    if (vdbg(1) == -2) then
+      vdbg = -1
+      call get_environment_variable('VADV_DEBUG', chDbg)
+      if (len_trim(chDbg) > 0) read(chDbg, *) vdbg
+    endif
     
     !$OMP PARALLEL DEFAULT(NONE) &
     !$OMP & PRIVATE(ilev, ix, iy,  iLevMinDiff, iLevMaxDiff, iThread, mystuff, &
@@ -2272,7 +2386,7 @@ nPass = 0
     !$OMP        & arMinAdvMass, depRules, nz_dispersion, have_negatives, wdr,  ifAllMoments, &
     !$OMP        & pXCellSize, pYCellSize,  error, pcnc2m, EulerStuff,  total_bark, &
     !$OMP        & ifPoles,  ifTalk, ifTunedRs, do_molec_diff, diffuse_cm_vert, maxpass, maxz, &
-    !$OMP        & dispersion_grid, now, aer_att_0, cld_att_0, aer_att_surf, cld_att_surf, julian_day)
+    !$OMP        & dispersion_grid, now, aer_att_0, cld_att_0, aer_att_surf, cld_att_surf, julian_day, vdbg)
 
 
     iThread = 0
@@ -2636,6 +2750,13 @@ if(ifTalk)call msg('Prior to advect_mass:',(/ix,iy,iLev,iSpecies/))
                           & mystuff%lineParams, mystuff%lineParamsAdvected,  mystuff%cellmass,& 
                           & .false., levMinadvection, levMaxadvection, nz_dispersion,&
                           & arMinAdvMass(ispecies), have_negatives, .true., 1.0) !Convert to CM
+            if (iSpecies == vdbg(1) .and. ix == vdbg(2) .and. iy == vdbg(3) .and. iSrc == 1) then
+              write(*,'(a,20es25.16)') 'CPUDBG xr', mystuff%lineParams(0:nz_dispersion)
+              write(*,'(a,20es25.16)') 'CPUDBG xa', mystuff%lineParamsAdvected(0:nz_dispersion)
+              write(*,'(a,20es25.16)') 'CPUDBG pout', mystuff%passengers_out(0,0:nz_dispersion+1)
+              write(*,'(a,20es25.16)') 'CPUDBG mo', mystuff%moment_line_out(1:nz_dispersion)
+              write(*,'(a,20es25.16)') 'CPUDBG w', mystuff%windRightTmp(0:nz_dispersion)
+            endif
 !             call msg( " MIn (0:nz+1)", mystuff%passengers(0,0:nz_dispersion+1,iSpecies, iSrc) )
 !             call msg("  MOut  (0:nz+1)", mystuff%passengers_out(0,0:nz_dispersion+1))
 
@@ -2759,6 +2880,14 @@ if(ifTalk)call msg('Starting vertical diffusion:',(/ix,iy,iLev,iSpecies/))
                 passDiffBak(:,0:nz_dispersion) = passDiff(:,0:nz_dispersion)
 #endif              
 
+                if (iSpecies == vdbg(1) .and. ix == vdbg(2) .and. iy == vdbg(3) .and. iSrc == 1) then
+                  write(*,'(a,i3,a,i3)') 'CPUDBG nst', N_time_steps, ' advfirst', merge(1,0,ifAdvFirst)
+                  write(*,'(a,es25.16)') 'CPUDBG vd', fVd
+                  write(*,'(a,20es25.16)') 'CPUDBG rr', mystuff%rho_over_R(0:nz_dispersion)
+                  write(*,'(a,20es25.16)') 'CPUDBG m_before', passDiff(0,0:nz_dispersion+1)
+                  write(*,'(a,20es25.16)') 'CPUDBG x_before', passDiff(nPass+1,0:nz_dispersion+1)
+                  write(*,'(a,20es25.16)') 'CPUDBG cm_in', CmDiff(1:nz_dispersion)
+                endif
                 call make_diffusion_passengers(mystuff%g_over_deltaP(0:nz_dispersion), &  !g_over_deltaP
                                     & mystuff%rho_over_R(0:nz_dispersion), &              ! rho_over_R_up
                                     & passDiff(:,0:nz_dispersion), nPass+2, &
@@ -2815,6 +2944,10 @@ if(ifTalk)call msg('Starting vertical diffusion:',(/ix,iy,iLev,iSpecies/))
                     endif
                   endif
 
+                if (iSpecies == vdbg(1) .and. ix == vdbg(2) .and. iy == vdbg(3) .and. iSrc == 1) then
+                  write(*,'(a,20es25.16)') 'CPUDBG m_after', passDiff(0,0:nz_dispersion+1)
+                  write(*,'(a,20es25.16)') 'CPUDBG x_after', passDiff(nPass+1,0:nz_dispersion+1)
+                endif
                   pDryDep%arM(iSpecies,iSrc,1,ix,iy) = pDryDep%arM(iSpecies,iSrc,1,ix,iy) + &
                                 &  passDiff(0,0)
                   passDiff(0,0) = 0
@@ -5777,5 +5910,1059 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
 
   endsubroutine test_advect_cell
   
+
+
+  !************************************************************************************
+
+  subroutine adv_euler_Galp_xy_v5_gpu(pDispFlds, moment_x, moment_y, moment_z, pDispBuf, &
+                                    & seconds, weight_past, garbage, x0_mass, xM_mass, y0_mass, yM_mass, &
+                                    & chem_rules, ifMoments, have_negatives, pBBuf, ifXfirst, ifDone)
+    !
+    ! adv_euler_Galp_xy_v5 on GPU. ifDone = .false. means: not applicable, run the CPU version.
+    ! Winds and air masses are combined here exactly as in adv_euler_Galp_xy_v5 and packed into
+    ! pinned memory; the maps are copied to the device and back.
+    !
+    implicit none
+    type(Tmass_map), intent(inout), target :: pDispFlds
+    type(Tmass_map), intent(inout), target :: moment_x, moment_y, moment_z
+    type(Tfield_buffer), pointer :: pDispBuf
+    real, intent(in) :: seconds, weight_past
+    real, dimension(:,:), intent(inout) :: garbage
+    real, dimension(:,:,:,:), intent(inout) :: x0_mass, xM_mass, y0_mass, yM_mass
+    type(Tchem_rules), intent(in) :: chem_rules
+    logical, intent(inout) :: ifMoments
+    logical, intent(in) :: have_negatives, ifXfirst
+    type(TboundaryBuffer), pointer :: pBBuf
+    logical, intent(out) :: ifDone
+
+    integer :: nSrc, nSp, nLev, nx, ny, iLev, ix, iy, i1d, iw, L, iTimesign, iSp, iSrc, iB, k, nres, nss
+    integer :: u_ind, v_ind, uadj_ind, vadj_ind, m_ind, nb(4), bt(4), bnd_idx(4), nAlong(4), ione, istat
+    integer(c_int32_t) :: ires
+    integer, dimension(:), pointer :: iarrptr
+    real, dimension(:), pointer :: arMinAdvMass, wp_, wf_, wa_, mp_, mf_
+    real, dimension(:,:,:,:), pointer :: pb
+    logical :: ifLoopX, ifLoopY, ok
+    character(len=32) :: chEnv
+    real, dimension(:,:,:,:,:), allocatable, target :: tm, tx, ty, tz
+    real, dimension(:,:), allocatable :: garbage0
+    real, dimension(:,:,:,:), allocatable :: x00, xM0, y00, yM0
+    real(r8k), dimension(:), allocatable :: cmax, csum
+    character(len=*), parameter :: sub_name = 'adv_euler_Galp_xy_v5_gpu'
+
+    ifDone = .false.
+    if (hadv_mode < 0) then
+      call get_environment_variable('SILAM_GPU_ADV', chEnv)
+      hadv_mode = 0
+      if (trim(chEnv) == '1') hadv_mode = 1
+      if (trim(chEnv) == 'check') hadv_mode = 2
+    endif
+    if (hadv_mode == 0) return
+
+    nSrc = pDispFlds%nSrc
+    nSp = pDispFlds%nSpecies
+    nLev = pDispFlds%n3d
+    nx = nx_dispersion
+    ny = ny_dispersion
+    !
+    ! Applicability: no MPI halo, no poles, triangle slabs, no passengers, borderless maps
+    !
+    ok = (wing_depth == 0) .and. (distributor_type == advect_tri) .and. (seconds > 0.) .and. &
+       & all(pBBuf%iBoundaryType(1:4) /= polar_boundary_type) .and. &
+       & all(lbound(pDispFlds%arM) == 1) .and. all(ubound(pDispFlds%arM) == (/nSp, nSrc, nLev, nx, ny/))
+    do iSp = 1, nSp
+      if (moment_x%passengers(iSp)%nPassengers /= 0) ok = .false.
+    end do
+    do iB = northern_boundary, western_boundary
+      if (.not. any(pBBuf%iBoundaryType(iB) == (/dirichlet_boundary_type, zero_boundary_type, &
+                                                & periodic_boundary_type/))) ok = .false.
+    end do
+    if (.not. ok) then
+      call msg_warning('GPU horizontal advection not applicable (MPI, poles, passengers, adjoint or ' // &
+                     & 'distributor): using the CPU', sub_name)
+      hadv_mode = 0
+      return
+    endif
+
+    ! boundaries: W, E, S, N
+    bnd_idx = (/western_boundary, eastern_boundary, southern_boundary, northern_boundary/)
+    nAlong = (/ny, ny, nx, nx/)
+    do k = 1, 4
+      bt(k) = 0
+      nb(k) = 1
+      if (pBBuf%iBoundaryType(bnd_idx(k)) == dirichlet_boundary_type) then
+        bt(k) = 1
+        nb(k) = max(1, pBBuf%nBoundarySpecies(bnd_idx(k)))
+      endif
+    end do
+
+    call hadv_make_handle(nSp, nSrc, nLev, nx, ny, maxval(nb))
+    if (error) return
+    if (.not. c_associated(hadv_h)) return   ! not created: CPU
+
+    if (.not. c_associated(hadv_h)) return   ! not created: CPU
+    nss = nSp*nSrc
+    nres = hadv_npart*nLev*nss + 2*nLev
+
+    iTimesign = sign(1,int(seconds))
+    arMinAdvMass => fu_low_mass_threshold(chem_rules)
+    iArrPtr => pDispBuf%buffer_quantities
+    m_ind = fu_index(iArrPtr, disp_cell_airmass_flag)
+    u_ind = fu_index(iArrPtr, disp_flux_celleast_flag)
+    v_ind = fu_index(iArrPtr, disp_flux_cellnorth_flag)
+    uadj_ind = fu_index(iArrPtr, disp_flux_celle_rt_flag)
+    vadj_ind = fu_index(iArrPtr, disp_flux_celln_rt_flag)
+    ifLoopX = (pBBuf%iBoundaryType(eastern_boundary) == periodic_boundary_type)
+    ifLoopY = (pBBuf%iBoundaryType(northern_boundary) == periodic_boundary_type)
+    !
+    ! Pack winds and air masses (same expressions as adv_euler_Galp_xy_v5)
+    !
+    !$OMP PARALLEL DO DEFAULT(NONE) PRIVATE(iLev, iy, ix, i1d, iw, L, wp_, wf_, wa_, mp_, mf_) &
+    !$OMP & SHARED(nLev, nx, ny, pDispBuf, u_ind, v_ind, uadj_ind, vadj_ind, m_ind, weight_past, iTimesign, &
+    !$OMP &        hg_windx, hg_windy, hg_cmx, hg_cmy)
+    do iLev = 1, nLev
+      wp_ => pDispBuf%p4d(u_ind)%past%p2d(ilev)%ptr
+      wf_ => pDispBuf%p4d(u_ind)%future%p2d(ilev)%ptr
+      wa_ => pDispBuf%p4d(uadj_ind)%present%p2d(ilev)%ptr
+      mp_ => pDispBuf%p4d(m_ind)%past%p2d(ilev)%ptr
+      mf_ => pDispBuf%p4d(m_ind)%future%p2d(ilev)%ptr
+      do iy = 1, ny
+        L = (iy-1) + ny*(iLev-1)
+        ix = (iy-1) * (nx+1) + 1
+        i1d = (iy-1) * nx + 1
+        hg_windx(L*(nx+1)+1:L*(nx+1)+nx+1) = iTimesign * (wp_(ix:ix+nx) * weight_past + &
+                                           & wf_(ix:ix+nx) * (1.-weight_past) + wa_(ix:ix+nx))
+        hg_cmx(L*nx+1:L*nx+nx) = mp_(i1d:i1d+nx-1) * weight_past + mf_(i1d:i1d+nx-1) * (1.-weight_past)
+      end do
+      wp_ => pDispBuf%p4d(v_ind)%past%p2d(ilev)%ptr
+      wf_ => pDispBuf%p4d(v_ind)%future%p2d(ilev)%ptr
+      wa_ => pDispBuf%p4d(vadj_ind)%present%p2d(ilev)%ptr
+      do ix = 1, nx
+        L = (ix-1) + nx*(iLev-1)
+        do iy = 1, ny
+          i1d = ix + (iy-1) * nx
+          hg_cmy(L*ny+iy) = mp_(i1d) * weight_past + mf_(i1d) * (1.-weight_past)
+        end do
+        do iy = 0, ny
+          i1d = ix + iy * nx
+          hg_windy(L*(ny+1)+iy+1) = iTimesign * (wp_(i1d) * weight_past + wf_(i1d) * (1.-weight_past) + wa_(i1d))
+        end do
+      end do
+    end do
+    !$OMP END PARALLEL DO
+
+    do k = 1, 4
+      if (bt(k) /= 1) cycle
+      pb => pBBuf%pBoundaryData(bnd_idx(k))%ptr
+      iw = 0
+      do iLev = 1, nLev
+        do i1d = 1, nAlong(k)
+          do iSp = 1, nb(k)
+            iw = iw + 1
+            select case(k)
+              case(1); hg_bndW(iw) = pb(iSp, 1, i1d, iLev)
+              case(2); hg_bndE(iw) = pb(iSp, 1, i1d, iLev)
+              case(3); hg_bndS(iw) = pb(iSp, 1, i1d, iLev)
+              case(4); hg_bndN(iw) = pb(iSp, 1, i1d, iLev)
+            end select
+          end do
+        end do
+      end do
+    end do
+    do iSp = 1, nSp
+      hg_thr(iSp) = arMinAdvMass(iSp)
+      do k = 1, 4
+        hg_bsp(iSp + nSp*(k-1)) = -1
+        if (bt(k) == 1) then
+          if (pBBuf%iBoundarySpecies(iSp, bnd_idx(k)) /= int_missing) &
+                & hg_bsp(iSp + nSp*(k-1)) = pBBuf%iBoundarySpecies(iSp, bnd_idx(k)) - 1
+        endif
+      end do
+    end do
+    ione = -1
+    if (pBBuf%iOnesSp /= int_missing) ione = pBBuf%iOnesSp - 1
+
+    ires = 0
+    if (.not. gpu_maps_dev) &
+      & ires = c_hadv_put_maps(hadv_h, c_loc(pDispFlds%arM(1,1,1,1,1)), c_loc(moment_x%arM(1,1,1,1,1)), &
+                         & c_loc(moment_y%arM(1,1,1,1,1)), c_loc(moment_z%arM(1,1,1,1,1)))
+    if (ires /= 0) then
+      call set_error('hadv_put_maps failed', sub_name)
+      return
+    endif
+
+    if (hadv_mode == 2) then
+      ! Reference: the CPU on the same input (its result is kept)
+      allocate(garbage0, source=garbage)
+      allocate(x00, source=x0_mass)
+      allocate(xM0, source=xM_mass)
+      allocate(y00, source=y0_mass)
+      allocate(yM0, source=yM_mass)
+      ok = ifMoments
+      call adv_euler_Galp_xy_v5(pDispFlds, moment_x, moment_y, moment_z, pDispBuf, seconds, weight_past, &
+                              & garbage, x0_mass, xM_mass, y0_mass, yM_mass, chem_rules, ifMoments, &
+                              & have_negatives, pBBuf, ifXfirst)
+      if (error) return
+      ires = c_hadv_run_xy(hadv_h, real(seconds, c_float), merge(1_c_int32_t, 0_c_int32_t, ifXfirst), &
+                         & merge(1_c_int32_t, 0_c_int32_t, ok), merge(1_c_int32_t, 0_c_int32_t, have_negatives), &
+                         & real(CMrelax, c_float), real(FWfac, c_float), int(bt(1), c_int32_t), &
+                         & int(bt(2), c_int32_t), int(bt(3), c_int32_t), int(bt(4), c_int32_t), &
+                         & int(nb(1), c_int32_t), int(nb(2), c_int32_t), int(nb(3), c_int32_t), &
+                         & int(nb(4), c_int32_t), int(ione, c_int32_t), merge(1_c_int32_t, 0_c_int32_t, ifLoopX), &
+                         & merge(1_c_int32_t, 0_c_int32_t, ifLoopY))
+      allocate(tm(nSp,nSrc,nLev,nx,ny), tx(nSp,nSrc,nLev,nx,ny), ty(nSp,nSrc,nLev,nx,ny), &
+             & tz(nSp,nSrc,nLev,nx,ny), stat=istat)
+      if (fu_fails(istat == 0, 'check arrays allocation failed', sub_name)) return
+      ires = c_hadv_get_maps(hadv_h, c_loc(tm), c_loc(tx), c_loc(ty), c_loc(tz))
+      call hadv_report_diff(pDispFlds%arM, moment_x%arM, moment_y%arM, moment_z%arM, tm, tx, ty, tz, &
+                          & nSp, nSrc, nLev, nx, ny)
+      ! budgets
+      call msg('GPU check: garbage CPU, GPU', real(sum(real(garbage, r8k) - garbage0)), &
+             & real(sum(hg_res(1:nLev*nss)) + sum(hg_res(nres+1:nres+nLev*nss))))
+      call msg('GPU check: in x0+xM CPU, GPU', real(sum(real(x0_mass(:,:,incoming,:), r8k) - x00(:,:,incoming,:)) + &
+                & sum(real(xM_mass(:,:,incoming,:), r8k) - xM0(:,:,incoming,:))), &
+                & real(sum(hg_res(nLev*nss+1:3*nLev*nss))))
+      call msg('GPU check: out x0+xM CPU, GPU', real(sum(real(x0_mass(:,:,outgoing,:), r8k) - x00(:,:,outgoing,:)) + &
+                & sum(real(xM_mass(:,:,outgoing,:), r8k) - xM0(:,:,outgoing,:))), &
+                & real(sum(hg_res(3*nLev*nss+1:5*nLev*nss))))
+      call msg('GPU check: in/out y CPU', real(sum(real(y0_mass(:,:,incoming,:), r8k) - y00(:,:,incoming,:)) + &
+                & sum(real(yM_mass(:,:,incoming,:), r8k) - yM0(:,:,incoming,:))), &
+                & real(sum(real(y0_mass(:,:,outgoing,:), r8k) - y00(:,:,outgoing,:)) + &
+                & sum(real(yM_mass(:,:,outgoing,:), r8k) - yM0(:,:,outgoing,:))))
+      call msg('GPU check: in/out y GPU', real(sum(hg_res(nres+nLev*nss+1:nres+3*nLev*nss))), &
+                & real(sum(hg_res(nres+3*nLev*nss+1:nres+5*nLev*nss))))
+      if (ires /= 0) call msg('GPU check: error flags', hg_err)
+      deallocate(tm, tx, ty, tz, garbage0, x00, xM0, y00, yM0)
+      ifDone = .true.
+      return
+    endif
+
+    ires = c_hadv_run_xy(hadv_h, real(seconds, c_float), merge(1_c_int32_t, 0_c_int32_t, ifXfirst), &
+                       & merge(1_c_int32_t, 0_c_int32_t, ifMoments), merge(1_c_int32_t, 0_c_int32_t, have_negatives), &
+                       & real(CMrelax, c_float), real(FWfac, c_float), int(bt(1), c_int32_t), &
+                       & int(bt(2), c_int32_t), int(bt(3), c_int32_t), int(bt(4), c_int32_t), &
+                       & int(nb(1), c_int32_t), int(nb(2), c_int32_t), int(nb(3), c_int32_t), &
+                       & int(nb(4), c_int32_t), int(ione, c_int32_t), merge(1_c_int32_t, 0_c_int32_t, ifLoopX), &
+                       & merge(1_c_int32_t, 0_c_int32_t, ifLoopY))
+    if (ires /= 0) then
+      call msg('GPU horizontal advection error flags (nan mass, cm fixed, cm bad, bnd neg, slab neg, ' // &
+             & 'zc msg, zc bad, cellboundaries):', hg_err)
+      call set_error('GPU horizontal advection failed', sub_name)
+      return
+    endif
+    if (gpu_keep_req .and. hadv_mode == 1 .and. vadv_mode /= 3) then
+      gpu_maps_dev = .true.          ! the next transport step continues on the device
+    else
+      ires = c_hadv_get_maps(hadv_h, c_loc(pDispFlds%arM(1,1,1,1,1)), c_loc(moment_x%arM(1,1,1,1,1)), &
+                           & c_loc(moment_y%arM(1,1,1,1,1)), c_loc(moment_z%arM(1,1,1,1,1)))
+      gpu_maps_dev = .false.
+    endif
+    ifMoments = .true.
+    !
+    ! Budgets: res(k, lev, ss) for x (first nres) and y; k = garbage, in left, in right, out left, out right
+    !
+    do iLev = 1, nLev
+      do iSrc = 1, nSrc
+        do iSp = 1, nSp
+          k = iSp + nSp*(iSrc-1) + nss*(iLev-1)
+          garbage(iSrc, iSp) = garbage(iSrc, iSp) + hg_res(k) + hg_res(nres + k)
+          if (.not. ifLoopX) then
+            x0_mass(iSrc, iSp, incoming, iLev) = x0_mass(iSrc, iSp, incoming, iLev) + hg_res(nLev*nss + k)
+            xM_mass(iSrc, iSp, incoming, iLev) = xM_mass(iSrc, iSp, incoming, iLev) + hg_res(2*nLev*nss + k)
+            x0_mass(iSrc, iSp, outgoing, iLev) = x0_mass(iSrc, iSp, outgoing, iLev) + hg_res(3*nLev*nss + k)
+            xM_mass(iSrc, iSp, outgoing, iLev) = xM_mass(iSrc, iSp, outgoing, iLev) + hg_res(4*nLev*nss + k)
+          endif
+          if (.not. ifLoopY) then
+            y0_mass(iSrc, iSp, incoming, iLev) = y0_mass(iSrc, iSp, incoming, iLev) + hg_res(nres + nLev*nss + k)
+            yM_mass(iSrc, iSp, incoming, iLev) = yM_mass(iSrc, iSp, incoming, iLev) + hg_res(nres + 2*nLev*nss + k)
+            y0_mass(iSrc, iSp, outgoing, iLev) = y0_mass(iSrc, iSp, outgoing, iLev) + hg_res(nres + 3*nLev*nss + k)
+            yM_mass(iSrc, iSp, outgoing, iLev) = yM_mass(iSrc, iSp, outgoing, iLev) + hg_res(nres + 4*nLev*nss + k)
+          endif
+        end do
+      end do
+    end do
+    allocate(cmax(nLev), csum(nLev))
+    k = hadv_npart*nLev*nss
+    do iLev = 1, nLev
+      cmax(iLev) = max(hg_res(k + iLev), hg_res(nres + k + iLev))
+      csum(iLev) = (hg_res(k + nLev + iLev) + hg_res(nres + k + nLev + iLev)) / (2.*nx*ny + 1e-5)
+    end do
+    call msg('adv_euler_Galp_xy_v5 GPU,' + distributor_name +', CMrelax:', CMrelax)
+    call msg('Max Courant for levels (min, mean, max):', (/ real(minval(cmax)), real(sum(cmax)/nLev), &
+                                                       & real(maxval(cmax)) /))
+    call msg('Mean Courant:', real(sum(csum)/nLev))
+    call msg('')
+    deallocate(cmax, csum)
+    ifDone = .true.
+
+  end subroutine adv_euler_Galp_xy_v5_gpu
+
+
+  !************************************************************************************
+
+  subroutine gpu_adv_keep_maps(ifKeep)
+    ! The next GPU transport (horizontal or vertical) leaves its result on the device when ifKeep.
+    logical, intent(in) :: ifKeep
+    gpu_keep_req = ifKeep
+  end subroutine gpu_adv_keep_maps
+
+  !************************************************************************************
+
+  function fu_gpu_adv_handle() result(h)
+    type(c_ptr) :: h
+    h = c_null_ptr
+    if (hadv_mode == 1 .and. vadv_mode /= 3 .and. c_associated(hadv_h)) h = hadv_h
+  end function fu_gpu_adv_handle
+
+  !************************************************************************************
+
+  subroutine gpu_adv_put_maps_now(pDispFlds, moment_x, moment_y, moment_z)
+    type(Tmass_map), intent(inout), target :: pDispFlds, moment_x, moment_y, moment_z
+    integer(c_int32_t) :: ires
+    if (gpu_maps_dev) return
+    ires = c_hadv_put_maps(hadv_h, c_loc(pDispFlds%arM(1,1,1,1,1)), c_loc(moment_x%arM(1,1,1,1,1)), &
+                         & c_loc(moment_y%arM(1,1,1,1,1)), c_loc(moment_z%arM(1,1,1,1,1)))
+    if (ires /= 0) then
+      call set_error('hadv_put_maps failed', 'gpu_adv_put_maps_now')
+      return
+    endif
+    gpu_maps_dev = .true.
+  end subroutine gpu_adv_put_maps_now
+
+  !************************************************************************************
+
+  logical function fu_gpu_resident()
+    ! The maps may stay on the device between time steps: SILAM_GPU_RESIDENT=1 and GPU transport.
+    ! Every host reader of the transport maps must then call gpu_adv_sync_maps (or gpu_adv_get_lowest).
+    character(len=8) :: chEnv
+    if (gpu_resident_state < 0) then
+      call get_environment_variable('SILAM_GPU_RESIDENT', chEnv)
+      gpu_resident_state = merge(1, 0, trim(chEnv) == '1')
+      if (gpu_resident_state == 1) call msg('GPU resident transport maps requested')
+    endif
+    fu_gpu_resident = gpu_resident_state == 1 .and. hadv_mode == 1 .and. vadv_mode /= 3 .and. &
+                    & c_associated(hadv_h)
+  end function fu_gpu_resident
+
+  !************************************************************************************
+
+  subroutine gpu_adv_flip_cm(have_negatives)
+    ! flip_cm of advect_eulerian_cloud on the device maps
+    logical, intent(in) :: have_negatives
+    integer(c_int32_t) :: ires
+    ires = c_hadv_flip_cm(hadv_h, merge(1_c_int32_t, 0_c_int32_t, have_negatives))
+    if (ires /= 0) call set_error('hadv_flip_cm failed', 'gpu_adv_flip_cm')
+  end subroutine gpu_adv_flip_cm
+
+  !************************************************************************************
+
+  subroutine gpu_adv_get_lowest(pDispFlds)
+    ! The lowest level of the device mass map into the host map; the device stays the newest copy.
+    type(Tmass_map), intent(inout) :: pDispFlds
+    real(c_float), dimension(:,:), allocatable, target :: tmp
+    integer(c_int32_t) :: ires
+    integer :: ix, iy, nspc
+    if (.not. gpu_maps_dev) return
+    nspc = pDispFlds%nSpecies * pDispFlds%nSrc
+    allocate(tmp(nspc, pDispFlds%nx * pDispFlds%ny))
+    ires = c_hadv_get_level(hadv_h, 0_c_int32_t, c_loc(tmp(1,1)))
+    if (ires /= 0) then
+      call set_error('hadv_get_level failed', 'gpu_adv_get_lowest')
+      return
+    endif
+    !$OMP PARALLEL DO collapse(2) DEFAULT(SHARED) PRIVATE(ix, iy)
+    do iy = 1, pDispFlds%ny
+      do ix = 1, pDispFlds%nx
+        pDispFlds%arM(1:pDispFlds%nSpecies, 1:pDispFlds%nSrc, 1, ix, iy) = &
+             & reshape(tmp(:, ix + pDispFlds%nx*(iy-1)), (/pDispFlds%nSpecies, pDispFlds%nSrc/))
+      end do
+    end do
+    !$OMP END PARALLEL DO
+  end subroutine gpu_adv_get_lowest
+
+  !************************************************************************************
+
+  subroutine gpu_adv_sync_maps(pDispFlds, moment_x, moment_y, moment_z)
+    ! Brings device-resident maps back to the host (no-op if the host copy is current).
+    type(Tmass_map), intent(inout), target :: pDispFlds, moment_x, moment_y, moment_z
+    integer(c_int32_t) :: ires
+    if (.not. gpu_maps_dev) return
+    ires = c_hadv_get_maps(hadv_h, c_loc(pDispFlds%arM(1,1,1,1,1)), c_loc(moment_x%arM(1,1,1,1,1)), &
+                         & c_loc(moment_y%arM(1,1,1,1,1)), c_loc(moment_z%arM(1,1,1,1,1)))
+    gpu_maps_dev = .false.
+    if (ires /= 0) call set_error('hadv_get_maps failed', 'gpu_adv_sync_maps')
+  end subroutine gpu_adv_sync_maps
+
+  !************************************************************************************
+
+  subroutine hadv_report_diff(am, ax, ay, az, bm, bx, by, bz, nSp, nSrc, nLev, nx, ny)
+    ! CPU (a) vs GPU (b) after the horizontal advection: masses relative, moments as centres of mass
+    implicit none
+    integer, intent(in) :: nSp, nSrc, nLev, nx, ny
+    real, dimension(nSp,nSrc,nLev,nx,ny), intent(in) :: am, ax, ay, az, bm, bx, by, bz
+    integer :: iSp, iSrc, iLev, ix, iy
+    integer(kind=8) :: nEq, nTot, nBig
+    real :: r, rmax, dcm, dcmax(3), fm
+    integer, dimension(5) :: iworst
+    nEq = 0; nTot = 0; nBig = 0; rmax = 0.; dcmax = 0.; iworst = 0
+    do iy = 1, ny
+      do ix = 1, nx
+        do iLev = 1, nLev
+          do iSrc = 1, nSrc
+            do iSp = 1, nSp
+              nTot = nTot + 1
+              if (am(iSp,iSrc,iLev,ix,iy) == bm(iSp,iSrc,iLev,ix,iy) .and. &
+                & ax(iSp,iSrc,iLev,ix,iy) == bx(iSp,iSrc,iLev,ix,iy) .and. &
+                & ay(iSp,iSrc,iLev,ix,iy) == by(iSp,iSrc,iLev,ix,iy) .and. &
+                & az(iSp,iSrc,iLev,ix,iy) == bz(iSp,iSrc,iLev,ix,iy)) then
+                nEq = nEq + 1
+                cycle
+              endif
+              fm = max(abs(am(iSp,iSrc,iLev,ix,iy)), abs(bm(iSp,iSrc,iLev,ix,iy)))
+              if (fm > 0.) then
+                r = abs(am(iSp,iSrc,iLev,ix,iy) - bm(iSp,iSrc,iLev,ix,iy)) / fm
+                if (r > 1e-6) nBig = nBig + 1
+                if (r > rmax) then
+                  rmax = r
+                  iworst = (/iSp, iSrc, iLev, ix, iy/)
+                endif
+                dcm = abs(ax(iSp,iSrc,iLev,ix,iy) - bx(iSp,iSrc,iLev,ix,iy)) / fm
+                dcmax(1) = max(dcmax(1), dcm)
+                dcm = abs(ay(iSp,iSrc,iLev,ix,iy) - by(iSp,iSrc,iLev,ix,iy)) / fm
+                dcmax(2) = max(dcmax(2), dcm)
+                dcm = abs(az(iSp,iSrc,iLev,ix,iy) - bz(iSp,iSrc,iLev,ix,iy)) / fm
+                dcmax(3) = max(dcmax(3), dcm)
+              endif
+            end do
+          end do
+        end do
+      end do
+    end do
+    call msg('GPU check: equal fraction, n(rel>1e-6), max rel mass diff', &
+           & (/real(nEq)/real(max(nTot,1_8)), real(nBig), rmax/))
+    call msg('GPU check: worst (sp, src, lev, ix, iy)', iworst)
+    if (iworst(1) > 0) call msg('GPU check: worst CPU, GPU mass', am(iworst(1),iworst(2),iworst(3),iworst(4),iworst(5)), &
+                              & bm(iworst(1),iworst(2),iworst(3),iworst(4),iworst(5)))
+    call msg('GPU check: max centre-of-mass diff x, y, z', dcmax)
+  end subroutine hadv_report_diff
+
+
+  !************************************************************************************
+
+  subroutine hadv_make_handle(nSp, nSrc, nLev, nx, ny, nbmax)
+    ! Creates the GPU advection state (maps on the device) and maps the pinned host arrays, once
+    use chem_dep_cbm5_SOA, only : cb5_set_transport_handle
+    implicit none
+    integer, intent(in) :: nSp, nSrc, nLev, nx, ny, nbmax
+    integer :: nres
+    if (c_associated(hadv_h)) return
+    call msg('Creating GPU advection, nSp, nSrc, nz, nx, ny:', (/nSp, nSrc, nLev, nx, ny/))
+    hadv_h = c_hadv_create(int(nSp, c_int32_t), int(nSrc, c_int32_t), int(nLev, c_int32_t), &
+                         & int(nx, c_int32_t), int(ny, c_int32_t), int(nbmax, c_int32_t))
+    if (.not. c_associated(hadv_h)) then
+      call msg_warning('GPU advection could not be created (GPU memory?): using the CPU', 'hadv_make_handle')
+      hadv_mode = 0
+      return
+    endif
+    call cb5_set_transport_handle(hadv_h)   ! the chemistry solver joins this device context
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 0_c_int32_t), hg_windx, [(nx+1)*ny*nLev])
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 1_c_int32_t), hg_windy, [(ny+1)*nx*nLev])
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 2_c_int32_t), hg_cmx, [nx*ny*nLev])
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 3_c_int32_t), hg_cmy, [nx*ny*nLev])
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 4_c_int32_t), hg_bndW, [nbmax*ny*nLev])
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 5_c_int32_t), hg_bndE, [nbmax*ny*nLev])
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 6_c_int32_t), hg_bndS, [nbmax*nx*nLev])
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 7_c_int32_t), hg_bndN, [nbmax*nx*nLev])
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 8_c_int32_t), hg_thr, [nSp])
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 9_c_int32_t), hg_bsp, [4*nSp])
+    nres = hadv_npart*nLev*nSp*nSrc + 2*nLev
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 10_c_int32_t), hg_res, [2*nres])
+    call c_f_pointer(c_hadv_host_ptr(hadv_h, 11_c_int32_t), hg_err, [hadv_nerr])
+  end subroutine hadv_make_handle
+
+
+  !************************************************************************************
+
+  integer function fu_hadv_nbmax(pBBuf)
+    ! Largest number of Dirichlet boundary species over the lateral boundaries (>= 1)
+    implicit none
+    type(TboundaryBuffer), pointer :: pBBuf
+    integer :: iB
+    fu_hadv_nbmax = 1
+    do iB = northern_boundary, western_boundary
+      if (pBBuf%iBoundaryType(iB) == dirichlet_boundary_type) &
+          & fu_hadv_nbmax = max(fu_hadv_nbmax, pBBuf%nBoundarySpecies(iB))
+    end do
+  end function fu_hadv_nbmax
+
+
+  !************************************************************************************
+
+  subroutine adv_diffusion_vertical_v5_gpu(pDispFlds, moment_x, moment_y, moment_z, pAerosolFlds, &
+                                         & aer_att_surf, cld_att_surf, aer_att_0, cld_att_0, &
+                                         & pHorizInterpStruct, ifHorizInterp, pMetBuf, pDispBuf, &
+                                         & seconds, weight_past, now, garbage, bottom_mass, top_mass, &
+                                         & pDryDep, pCnc2m, pBBuf, chem_rules, &
+                                         & have_negatives, wdr, ifAllMoments, ifAdvFirst, ifDone)
+    !
+    ! adv_diffusion_vertical_v5 on GPU. ifDone = .false.: not applicable, run the CPU version.
+    ! Column parameters (winds, air masses, densities, pressures, meteo resistances, temperature and
+    ! humidity for settling) are computed here with the expressions of adv_diffusion_vertical_v5.
+    ! Phase 1 on the GPU returns the reference heights of the depositing species and the lowest-layer
+    ! masses; the surface resistances and deposition velocities are computed here with the original
+    ! get_Rs_2013 / get_rs and fu_get_vd; phase 2 does the diffusion with dry deposition and the
+    ! advection (the order given by ifAdvFirst) and the write-back.
+    !
+    use materials, only : get_wet_particle_param
+    implicit none
+    type(Tmass_map), intent(inout), target :: pDispFlds, pDryDep, moment_x, moment_y, moment_z, pCnc2m, &
+                                           & pAerosolFlds
+    real, dimension(:,:), intent(in) :: aer_att_surf, cld_att_surf, aer_att_0, cld_att_0
+    type(THorizInterpStruct), pointer :: pHorizInterpStruct
+    logical, intent(in) :: ifHorizInterp
+    type(Tfield_buffer), intent(in) :: pMetBuf, pDispBuf
+    real, intent(in) :: seconds, weight_past
+    TYPE(silja_time), INTENT(in) :: now
+    real, dimension(:,:), intent(inout) :: garbage
+    real, dimension(:,:,:), intent(inout) :: bottom_mass, top_mass
+    type(TboundaryBuffer), pointer :: pBBuf
+    type(Tchem_rules), intent(in) :: chem_rules
+    logical, intent(in) :: have_negatives, ifAdvFirst
+    logical, intent(inout) :: ifAllMoments
+    TYPE(silja_wdr), INTENT(in) :: wdr
+    logical, intent(out) :: ifDone
+
+    integer :: nSp, nSrc, nz, nzm, nx, ny, ncol, ncf, ndep, iSp, iSrc, iLev, ix, iy, icol, idep, iTmp, &
+             & indexMeteo, indexDisp, timeSign, leveltype, ione, julian_day, istat, nBadRs, nBadMet, nBadP, iB
+    integer :: m_ind, w_ind, wadj_ind, zSize_ind, r_down_met_ind, temper_ind, rh_ind, ps_ind, z_ind
+    integer(c_int32_t) :: ires
+    integer, dimension(:), pointer :: iArrPtr
+    real, dimension(:), pointer :: arMinAdvMass, pXCellSize, pYCellSize
+    type(Tdeposition_rules), pointer :: deprules
+    type(T_Galp_v5_vert_shared_stuff), pointer :: stuff
+    logical :: ok, ifSettlingNeeded, ifTopDir, ifTunedRs, ifTunedAny, ifAer, ifMomIn
+    real :: seconds_abs, fTmp, fTmp1, dh1, dh2, fTemper, fRelHum, dens, alpha, beta, deliq, lat, lon, cosza, &
+          & iVd2m, z, dmm
+    real(r8k) :: ps
+    real, dimension(:), allocatable :: wr, cm, rho, rdm, p_met, z_met, cmr, gdp, tcol, rhcol, R_Surf, mmrv, cmaxv
+    real(r8k), dimension(:), allocatable :: pab
+    real, dimension(:,:,:,:,:), allocatable, target :: tm, tx, ty, tz
+    real, dimension(:,:,:,:,:), allocatable :: dd0
+    real, dimension(:,:), allocatable :: garbage0
+    real, dimension(:,:,:), allocatable :: bot0, top0
+    real(r8k) :: dsum(2), dmax
+    character(len=32) :: chEnv
+    character(len=*), parameter :: sub_name = 'adv_diffusion_vertical_v5_gpu'
+
+    ifDone = .false.
+    if (hadv_mode < 0) then
+      call get_environment_variable('SILAM_GPU_ADV', chEnv)
+      hadv_mode = 0
+      if (trim(chEnv) == '1') hadv_mode = 1
+      if (trim(chEnv) == 'check') hadv_mode = 2
+    endif
+    if (hadv_mode == 0) return
+    if (vadv_mode < 0) then
+      call get_environment_variable('SILAM_GPU_VADV', chEnv)  ! 1 = on (3 = species listed)
+      vadv_mode = 1
+      if (trim(chEnv) == '0') vadv_mode = 0
+    endif
+    if (vadv_mode == 0) return
+
+    nSrc = pDispFlds%nSrc
+    nSp = pDispFlds%nSpecies
+    nz = nz_dispersion
+    nzm = nz_meteo
+    nx = nx_dispersion
+    ny = ny_dispersion
+    ncol = nx*ny
+    ncf = 7*nz + nzm + 8
+    stuff => EulerStuff%Galp5zShared
+    leveltype = fu_leveltype(dispersion_vertical)
+    if (do_vert_diff) do_vert_diff = (fu_kz_param(wdr) /= zero_kz)
+    depRules => fu_deposition_rules(chem_rules)
+    call verify_deposition(pDispFlds%species, nSp, deprules)
+    if (error) return
+    !
+    ! Applicability
+    !
+    ok = (wing_depth == 0) .and. (distributor_type == advect_tri) .and. (seconds > 0.) .and. &
+       & (FWfac == 1.) .and. do_vert_diff .and. (.not. defined(pCnc2m)) .and. &
+       & (.not. allocated(stuff%xminus_moldiff)) .and. (.not. do_molec_diff) .and. &
+       & nz <= 16 .and. nzm <= 94 .and. &
+       & all(pBBuf%iBoundaryType(northern_boundary:southern_boundary) /= polar_boundary_type) .and. &
+       & pBBuf%iBoundaryType(bottom_boundary) == zero_boundary_type .and. &
+       & any(pBBuf%iBoundaryType(top_boundary) == (/dirichlet_boundary_type, zero_boundary_type/)) .and. &
+       & all(lbound(pDispFlds%arM) == 1) .and. all(ubound(pDispFlds%arM) == (/nSp, nSrc, nz, nx, ny/))
+    do iSp = 1, nSp
+      if (moment_z%passengers(iSp)%nPassengers /= 0) ok = .false.
+    end do
+    do iTmp = 1, deprules%nAerosolsDepositing   ! aerosols with settling velocity but not "settling"
+      if (.not. fu_massmean_d(pDispFlds%species(deprules%indAerosolDepositing(iTmp))%mode) > 1e-9) ok = .false.
+    end do
+    if (.not. ok) then
+      call msg_warning('GPU vertical advection not applicable (MPI, poles, cnc2m, molecular diffusion, ' // &
+                     & 'passengers, FWfac, no diffusion, too many levels): using the CPU', sub_name)
+      vadv_mode = 0
+      return
+    endif
+
+    call hadv_make_handle(nSp, nSrc, nz, nx, ny, fu_hadv_nbmax(pBBuf))
+    if (error) return
+    if (.not. c_associated(hadv_h)) return   ! not created: CPU
+
+    if (.not. c_associated(hadv_h)) return   ! not created: CPU
+    ifTopDir = (pBBuf%iBoundaryType(top_boundary) == dirichlet_boundary_type)
+    if (.not. c_associated(vadv_h)) then
+      vadv_nbt = 1
+      if (ifTopDir) vadv_nbt = max(1, pBBuf%nBoundarySpecies(top_boundary))
+      vadv_ndep = deprules%nGasesDepositing + deprules%nAerosolsDepositing
+      allocate(vg_colf(ncf, ncol), vg_cold(nz+1, ncol), vg_abm(2*(nzm+2)), vg_spi(vadv_nspi, nSp), &
+             & vg_spf(vadv_nspf, nSp), vg_bnd(vadv_nbt, ncol), vg_cv(nSrc+1, ncol), vg_m1(nSrc, ncol), &
+             & vg_zref(nSrc, max(1,vadv_ndep), ncol), vg_vd(nSrc, max(1,vadv_ndep), ncol), &
+             & vg_ddep(nSrc, max(1,vadv_ndep), ncol), vg_res(nSp, nSrc, vadv_nvp), vg_err(vadv_nerr), &
+             & vg_imet(ncol), vg_deplist(max(1,vadv_ndep)), vg_depidx(nSp), stat=istat)
+      if (fu_fails(istat == 0, 'GPU vertical arrays allocation failed', sub_name)) return
+      vg_depidx(:) = -1
+      do iTmp = 1, deprules%nGasesDepositing
+        vg_deplist(iTmp) = deprules%indGasesDepositing(iTmp)
+      end do
+      do iTmp = 1, deprules%nAerosolsDepositing
+        vg_deplist(deprules%nGasesDepositing + iTmp) = deprules%indAerosolDepositing(iTmp)
+      end do
+      do iTmp = 1, vadv_ndep
+        vg_depidx(vg_deplist(iTmp)) = iTmp - 1
+      end do
+      call msg('Creating GPU vertical advection, nz_meteo, depositing species, top boundary species:', &
+             & (/nzm, vadv_ndep, vadv_nbt/))
+      vadv_h = c_vadv_create(hadv_h, int(nzm, c_int32_t), 1_c_int32_t, int(vadv_ndep, c_int32_t), &
+                           & int(vadv_nbt, c_int32_t))
+      if (.not. c_associated(vadv_h)) then
+        call msg_warning('GPU vertical advection could not be created (GPU memory?): using the CPU', sub_name)
+        vadv_mode = 0
+        return
+      endif
+    endif
+    ndep = vadv_ndep
+
+    seconds_abs = abs(seconds)
+    timeSign = sign(1,int(seconds))
+    arMinAdvMass => fu_low_mass_threshold(chem_rules)
+    pXCellSize => fu_grid_data(dispersion_cell_x_size_fld)
+    pYCellSize => fu_grid_data(dispersion_cell_y_size_fld)
+    iArrPtr => pMetBuf%buffer_quantities
+    r_down_met_ind = fu_index(iArrPtr, R_down_meteo_flag)
+    temper_ind = fu_index(iArrptr, temperature_flag)
+    rh_ind = fu_index(iArrptr, relative_humidity_flag)
+    ps_ind = fu_index(iArrptr, surface_pressure_flag)
+    z_ind = fu_index(iArrptr, height_flag)
+    iArrPtr => pDispBuf%buffer_quantities
+    m_ind = fu_index(iArrPtr, disp_cell_airmass_flag)
+    w_ind = fu_index(iArrptr, disp_flux_celltop_flag)
+    wadj_ind = fu_index(iArrptr, disp_flux_cellt_rt_flag)
+    zSize_ind = fu_index(iArrPtr, cell_size_z_flag)
+    if (any((/w_ind, wadj_ind, m_ind, ps_ind, r_down_met_ind/) == int_missing)) then
+      call set_error('Not all meteo quantities found', sub_name)
+      return
+    end if
+    julian_day = fu_julian_date(now)
+    !
+    ! Species tables
+    !
+    ifSettlingNeeded = .false.
+    do iSp = 1, nSp
+      dmm = fu_massmean_d(pDispFlds%species(iSp)%mode)
+      if (dmm > 1e-9) ifSettlingNeeded = .true.
+      call get_wet_particle_param(pDispFlds%species(iSp)%material, ifAer, dens, alpha, beta, deliq)
+      vg_spi(:, iSp) = -1
+      if (ifTopDir) then
+        if (pBBuf%iBoundarySpecies(iSp, top_boundary) /= int_missing) &
+              & vg_spi(1, iSp) = pBBuf%iBoundarySpecies(iSp, top_boundary) - 1
+      endif
+      vg_spi(2, iSp) = vg_depidx(iSp)
+      if (iSp == indSO2) vg_spi(3, iSp) = 0
+      vg_spi(4, iSp) = 0
+      if (vg_depidx(iSp) >= deprules%nGasesDepositing .and. dmm > 1e-9) vg_spi(4, iSp) = 1  ! aerosols
+      vg_spi(5, iSp) = merge(1, 0, ifAer)
+      vg_spf(:, iSp) = (/arMinAdvMass(iSp), dmm, deliq, dens, alpha, beta/)
+    end do
+    if (hadv_mode == 2 .and. vadv_mode == 1) then
+      do iSp = 1, nSp
+        call msg('GPU vertical species: ' // trim(fu_str(pDispFlds%species(iSp))) // &
+               & ' (top bnd, dep, gas, settles, aerosol):', (/iSp, vg_spi(:, iSp)/))
+      end do
+      vadv_mode = 3   ! listed once
+    endif
+    vg_abm(1:nzm+2) = stuff%a_met(0:nzm+1)
+    vg_abm(nzm+3:2*nzm+4) = stuff%b_met(0:nzm+1)
+    ione = -1
+    if (pBBuf%iOnesSp /= int_missing) ione = pBBuf%iOnesSp - 1
+    if (ifTopDir) then
+      !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(ix, iy, iSp)
+      do iy = 1, ny
+        do ix = 1, nx
+          do iSp = 1, vadv_nbt
+            vg_bnd(iSp, ix + (iy-1)*nx) = pBBuf%pBoundaryData(top_boundary)%ptr(iSp, 1, ix, iy)
+          end do
+        end do
+      end do
+      !$OMP END PARALLEL DO
+    endif
+    !
+    ! Column parameters, as in adv_diffusion_vertical_v5
+    !
+    allocate(cmaxv(nz))
+    cmaxv = 0.
+    nBadMet = 0
+    nBadP = 0
+    !$OMP PARALLEL DEFAULT(SHARED) PRIVATE(ix, iy, icol, iLev, iTmp, indexMeteo, indexDisp, ps, p_met, z_met, pab, &
+    !$OMP & wr, cm, rho, rdm, cmr, gdp, tcol, rhcol, fTmp, fTmp1, dh1, dh2, fTemper, fRelHum)
+    allocate(p_met(0:nzm+1), z_met(0:nzm+1), pab(0:nz), wr(0:nz), cm(1:nz), rho(0:nz), rdm(0:nzm+1), &
+           & cmr(1:nz), gdp(1:nz), tcol(1:nz), rhcol(1:nz))
+    tcol = 0.
+    fRelHum = real_missing
+    rhcol = fRelHum
+    !$OMP DO collapse(2) reduction(max:cmaxv) reduction(+:nBadMet, nBadP)
+    do iy = 1, ny
+      do ix = 1, nx
+        icol = ix + (iy-1)*nx
+        indexDisp = icol
+        indexMeteo = fu_grid_index(nx_meteo, ix, iy, pHorizInterpStruct)
+        vg_imet(icol) = indexMeteo
+        if (indexMeteo < 1 .or. indexMeteo > fs_meteo) then
+          nBadMet = nBadMet + 1
+          cycle
+        endif
+        ps = fu_get_value(pMetBuf%p2d(ps_ind), nx_meteo, ix, iy, weight_past, pHorizInterpStruct, ifHorizInterp)
+        p_met(0:nzm+1) = stuff%a_met(0:nzm+1) + stuff%b_met(0:nzm+1)*ps
+        if (leveltype == layer_btw_2_height) then
+          pab(0) = ps
+          z_met(0) = 0.
+          call column_from_buffer(pMetBuf, z_ind, ix, iy, nx_meteo, z_met(1:nzm), &
+                                & pHorizInterpStruct, stuff%pVertInterpTop, ifHorizInterp, .false., weight_past)
+          iTmp = 1
+          do iLev = 1, nz
+            fTmp = stuff%disp_layer_top_m(iLev)
+            do iTmp = iTmp, nzm
+              if (z_met(iTmp) > fTmp) exit
+            enddo
+            fTmp1 = (fTmp-z_met(iTmp))/(z_met(iTmp-1)-z_met(iTmp))
+            pab(iLev) = p_met(iTmp-1)*fTmp1 + p_met(iTmp)*(1.-fTmp1)
+          enddo
+          if (any(pab(0:nz-1) <= pab(1:nz))) nBadP = nBadP + 1
+        else
+          pab(0:nz) = stuff%a_half_disp(1:nz+1) + stuff%b_half_disp(1:nz+1) * ps
+        endif
+        wr(0) = 0.0
+        do iLev = 1, nz
+          wr(iLev) = pDispBuf%p4d(w_ind)%past%p2d(ilev)%ptr(indexDisp)*weight_past + &
+                   & pDispBuf%p4d(w_ind)%future%p2d(ilev)%ptr(indexDisp) * (1. - weight_past) + &
+                   & pDispBuf%p4d(wadj_ind)%present%p2d(ilev)%ptr(indexDisp)
+          cm(iLev) = pDispBuf%p4d(m_ind)%past%p2d(ilev)%ptr(indexDisp) *weight_past + &
+                   & pDispBuf%p4d(m_ind)%future%p2d(ilev)%ptr(indexDisp) * (1. - weight_past)
+          rho(iLev) = cm(iLev) /  &
+             & ( pXCellSize(indexDisp) * pYCellSize(indexDisp)  &
+             &    * ( pDispBuf%p4d(zSize_ind)%past%p2d(ilev)%ptr(indexDisp) * weight_past + &
+             &       pDispBuf%p4d(zSize_ind)%future%p2d(ilev)%ptr(indexDisp) * (1. -weight_past)))
+        end do
+        rho(0) = rho(1)
+        do iLev = 1, nz
+          cmaxv(iLev) = max(cmaxv(iLev), abs(seconds*wr(iLev) / cm(iLev)))
+        end do
+        if (ifSettlingNeeded) then
+          do iLev = 1, nz
+            tcol(iLev) = fu_get_value(pMetBuf%p4d(temper_ind), nx_meteo, ix, iy, iLev, weight_past, &
+                                    & pHorizInterpStruct, stuff%pVertInterpTop, ifHorizInterp, .true.)
+            if (rh_ind > 0) then
+              rhcol(iLev) = fu_get_value(pMetBuf%p4d(rh_ind), nx_meteo, ix, iy, iLev, weight_past, &
+                                       & pHorizInterpStruct, stuff%pVertInterpTop, ifHorizInterp, .true.)
+            endif
+          end do
+        endif
+        if (leveltype == layer_btw_2_height) then
+          dh1 = stuff%disp_layer_top_m(1) - stuff%disp_layer_top_m(0)
+          dh2 = stuff%disp_layer_top_m(2) - stuff%disp_layer_top_m(1)
+        else
+          dh1 = 2*(pab(0)-pab(1)) / ( (rho(0) + rho(1)) * g)
+          dh2 = 2*(pab(1)-pab(2)) / ( (rho(1) + rho(2))* g)
+        endif
+        do iTmp = 1, nzm
+          rdm(iTmp) = pMetBuf%p4d(r_down_met_ind)%past%p2d(iTmp)%ptr(indexMeteo) * weight_past + &
+                    & pMetBuf%p4d(r_down_met_ind)%future%p2d(iTmp)%ptr(indexMeteo) *  (1.-weight_past)
+          if (rdm(iTmp) < 0) then
+            call msg('Negative meteo resistance at reading from meteobuffer:', iTmp, rdm(iTmp))
+            call msg('Meteo and dispersion indices:',(/indexMeteo, ix,iy/))
+          endif
+        enddo
+        rdm(nzm+1) = rdm(nzm)
+        rdm(0) = 0.
+        gdp(1:nz) = pXCellSize(indexDisp) * pYCellSize(indexDisp) / cm(1:nz)
+        if (diffuse_cm_vert) then
+          call prepareDiffCMvert(cmr, rho, pab, rdm, p_met, seconds_abs)
+        else
+          cmr(1:nz) = 1.
+        endif
+        vg_colf(1:nz+1, icol) = wr(0:nz)
+        vg_colf(nz+2:2*nz+1, icol) = cm(1:nz)
+        vg_colf(2*nz+2:3*nz+2, icol) = rho(0:nz)
+        vg_colf(3*nz+3:4*nz+2, icol) = gdp(1:nz)
+        vg_colf(4*nz+3:5*nz+2, icol) = cmr(1:nz)
+        vg_colf(5*nz+3:6*nz+2, icol) = tcol(1:nz)
+        vg_colf(6*nz+3:7*nz+2, icol) = rhcol(1:nz)
+        vg_colf(7*nz+3:7*nz+nzm+4, icol) = rdm(0:nzm+1)
+        vg_colf(7*nz+nzm+5, icol) = dh1
+        vg_colf(7*nz+nzm+6, icol) = dh2
+        vg_colf(7*nz+nzm+7, icol) = pXCellSize(indexDisp) * pYCellSize(indexDisp)
+        vg_colf(7*nz+nzm+8, icol) = real(ps)
+        vg_cold(1:nz+1, icol) = pab(0:nz)
+      end do
+    end do
+    !$OMP END DO
+    deallocate(p_met, z_met, pab, wr, cm, rho, rdm, cmr, gdp, tcol, rhcol)
+    !$OMP END PARALLEL
+    if (nBadMet > 0) then
+      call set_error('Bad meteo index', sub_name)
+      return
+    endif
+    if (nBadP > 0) then
+      call set_error('non_monotonous pressure at level top...', sub_name)
+      return
+    endif
+
+    ires = 0
+    if (.not. gpu_maps_dev) &
+      & ires = c_hadv_put_maps(hadv_h, c_loc(pDispFlds%arM(1,1,1,1,1)), c_loc(moment_x%arM(1,1,1,1,1)), &
+                         & c_loc(moment_y%arM(1,1,1,1,1)), c_loc(moment_z%arM(1,1,1,1,1)))
+    if (ires /= 0) then
+      call set_error('hadv_put_maps failed', sub_name)
+      return
+    endif
+    ifMomIn = ifAllMoments
+    if (hadv_mode == 2) then
+      ! Reference: the CPU on the same input (its result is kept)
+      allocate(garbage0, source=garbage)
+      allocate(bot0, source=bottom_mass)
+      allocate(top0, source=top_mass)
+      allocate(dd0, source=pDryDep%arM)
+      call adv_diffusion_vertical_v5(pDispFlds, moment_x, moment_y, moment_z, pAerosolFlds, &
+                                   & aer_att_surf, cld_att_surf, aer_att_0, cld_att_0, &
+                                   & pHorizInterpStruct, ifHorizInterp, pMetBuf, pDispBuf, &
+                                   & seconds, weight_past, now, garbage, bottom_mass, top_mass, &
+                                   & pDryDep, pCnc2m, pBBuf, chem_rules, &
+                                   & have_negatives, wdr, ifAllMoments, ifAdvFirst, .false.)
+      if (error) return
+    endif
+
+    ires = c_vadv_phase1(hadv_h, vadv_h, c_loc(vg_colf), c_loc(vg_cold), c_loc(vg_abm), c_loc(vg_spi), &
+                       & c_loc(vg_spf), c_loc(vg_bnd), real(seconds, c_float), real(timeSign, c_float), &
+                       & merge(1_c_int32_t, 0_c_int32_t, ifAdvFirst), merge(1_c_int32_t, 0_c_int32_t, ifMomIn), &
+                       & merge(1_c_int32_t, 0_c_int32_t, have_negatives), real(FWfac, c_float), &
+                       & merge(1_c_int32_t, 0_c_int32_t, diffuse_cm_vert), &
+                       & merge(1_c_int32_t, 0_c_int32_t, ifSettlingNeeded), &
+                       & merge(1_c_int32_t, 0_c_int32_t, deprules%ifHumidityDependent), &
+                       & real(deprules%fDefaultRelHumidity, c_float), merge(1_c_int32_t, 0_c_int32_t, ifTopDir), &
+                       & int(ione, c_int32_t), c_loc(vg_m1), c_loc(vg_zref), c_loc(vg_cv))
+    if (ires /= 0) then
+      call set_error('vadv_phase1 failed', sub_name)
+      return
+    endif
+    !
+    ! Surface resistances and deposition velocities, as in adv_diffusion_vertical_v5
+    !
+    nBadRs = 0
+    ifTunedAny = .false.
+    !$OMP PARALLEL DEFAULT(SHARED) PRIVATE(ix, iy, icol, idep, iSp, iSrc, indexMeteo, lat, lon, cosza, &
+    !$OMP & R_Surf, mmrv, z, iVd2m, ifTunedRs)
+    allocate(R_Surf(nSp), mmrv(nSp))
+    !$OMP DO collapse(2) reduction(+:nBadRs) reduction(.or.:ifTunedAny)
+    do iy = 1, ny
+      do ix = 1, nx
+        icol = ix + (iy-1)*nx
+        if (vg_cv(nSrc+1, icol) == 0) cycle
+        indexMeteo = vg_imet(icol)
+        if ( deprules%RsType == DryD_Rs_standard) then
+          call get_rs(pDispFlds%species, nSp, indexMeteo, weight_past, deprules, R_Surf)
+        else
+          lat = fu_lat_geographical_from_grid(real(ix), real(iy), dispersion_grid)
+          lon = fu_lon_geographical_from_grid(real(ix), real(iy), dispersion_grid)
+          cosza = fu_solar_zenith_angle_cos(lon, lat, now)
+          mmrv(1:nSp) = 0.
+          if (indSO2 > 0) mmrv(indSO2) = sum(vg_m1(1:nSrc, icol))
+          mmrv(1:nSp) = mmrv(1:nSp) / vg_colf(nz+2, icol)
+          call get_Rs_2013(pDispFlds%species, mmrv, &
+               & aer_att_surf(ix,iy), cld_att_surf(ix,iy), aer_att_0(ix,iy), cld_att_0(ix,iy), &
+               & cosza, nSp, indexMeteo, weight_past, deprules, R_Surf, ifTunedRs, julian_day)
+          if (ifTunedRs) ifTunedAny = .true.
+        endif
+        do iSp = 1, nSp
+          if (R_Surf(iSp) >= -0.5 .and. vg_depidx(iSp) < 0) nBadRs = nBadRs + 1
+        end do
+        do idep = 1, ndep
+          iSp = vg_deplist(idep)
+          do iSrc = 1, nSrc
+            z = vg_zref(iSrc, idep, icol)
+            if (z >= 0. .and. R_Surf(iSp) >= -0.5) then
+              iVd2m = 0
+              vg_vd(iSrc, idep, icol) = fu_get_vd(z, pDispFlds%species(iSp), indexMeteo, weight_past, &
+                                                & R_Surf(iSp), deprules%DryDepType, timeSign, iVd2m)
+            else
+              vg_vd(iSrc, idep, icol) = -1.
+            endif
+          end do
+        end do
+      end do
+    end do
+    !$OMP END DO
+    deallocate(R_Surf, mmrv)
+    !$OMP END PARALLEL
+    if (nBadRs > 0) then
+      call set_error('Depositing species outside the deposition lists', sub_name)
+      return
+    endif
+    if (ifTunedAny) call msg_warning('Tuned Rs values used','adv_diffusion_vertical_v5')
+
+    ires = c_vadv_phase2(hadv_h, vadv_h, c_loc(vg_vd), c_loc(vg_ddep), c_loc(vg_res), c_loc(vg_err))
+    if (ires /= 0) then
+      call msg('GPU vertical error flags (cm fixed, cm bad, bnd neg, slab neg, zc msg, zc bad, cellboundaries, ' // &
+             & 'bottom mass, cm out, diff B, diff mass, R neg, strange cm, meteo level):', vg_err)
+      if (hadv_mode /= 2) then
+        call set_error('GPU vertical advection failed', sub_name)
+        return
+      endif
+    endif
+
+    if (hadv_mode == 2) then
+      allocate(tm(nSp,nSrc,nz,nx,ny), tx(nSp,nSrc,nz,nx,ny), ty(nSp,nSrc,nz,nx,ny), &
+             & tz(nSp,nSrc,nz,nx,ny), stat=istat)
+      if (fu_fails(istat == 0, 'check arrays allocation failed', sub_name)) return
+      ires = c_hadv_get_maps(hadv_h, c_loc(tm), c_loc(tx), c_loc(ty), c_loc(tz))
+      call msg('GPU vertical check, advection first:', merge(1, 0, ifAdvFirst))
+      call hadv_report_diff(pDispFlds%arM, moment_x%arM, moment_y%arM, moment_z%arM, tm, tx, ty, tz, &
+                          & nSp, nSrc, nz, nx, ny)
+      call vadv_dump_diff(pDispFlds%arM, moment_x%arM, moment_y%arM, moment_z%arM, tm, tx, ty, tz, &
+                        & nSp, nSrc, nz, nx, ny)
+      ! dry deposition: GPU = before + increments
+      iTmp = 0
+      icol = 0
+      dmax = 0.
+      dsum = 0.
+      do iy = 1, ny
+        do ix = 1, nx
+          do idep = 1, ndep
+            iSp = vg_deplist(idep)
+            do iSrc = 1, nSrc
+              fTmp = dd0(iSp,iSrc,1,ix,iy) + vg_ddep(iSrc, idep, ix + (iy-1)*nx)
+              fTmp1 = pDryDep%arM(iSp,iSrc,1,ix,iy)
+              icol = icol + 1
+              dsum(1) = dsum(1) + (fTmp1 - dd0(iSp,iSrc,1,ix,iy))
+              dsum(2) = dsum(2) + vg_ddep(iSrc, idep, ix + (iy-1)*nx)
+              if (fTmp == fTmp1) then
+                iTmp = iTmp + 1
+              else
+                dmax = max(dmax, real(abs(fTmp - fTmp1), r8k) / max(abs(fTmp), abs(fTmp1)))
+              endif
+            end do
+          end do
+        end do
+      end do
+      call msg('GPU check: drydep equal fraction, max rel diff', real(iTmp)/real(max(icol,1)), real(dmax))
+      call msg('GPU check: drydep total CPU, GPU', real(dsum(1)), real(dsum(2)))
+      call msg('GPU check: garbage CPU, GPU', real(sum(real(garbage, r8k) - garbage0)), real(sum(vg_res(:,:,1))))
+      call msg('GPU check: top in CPU, GPU', real(sum(real(top_mass(:,:,incoming), r8k) - top0(:,:,incoming))), &
+             & real(sum(vg_res(:,:,3))))
+      call msg('GPU check: top out CPU, GPU', real(sum(real(top_mass(:,:,outgoing), r8k) - top0(:,:,outgoing))), &
+             & real(sum(vg_res(:,:,5))))
+      call msg('GPU check: bottom out CPU, GPU', &
+             & real(sum(real(bottom_mass(:,:,outgoing), r8k) - bot0(:,:,outgoing))), real(sum(vg_res(:,:,4))))
+      iTmp = 0
+      do iy = 1, ny
+        do ix = 1, nx
+          do iSrc = 1, nSrc
+            if (pDispFlds%ifColumnValid(iSrc,ix,iy) .neqv. (vg_cv(iSrc, ix + (iy-1)*nx) /= 0)) iTmp = iTmp + 1
+          end do
+        end do
+      end do
+      call msg('GPU check: ifColumnValid differences', iTmp)
+      deallocate(tm, tx, ty, tz, garbage0, bot0, top0, dd0)
+      ifDone = .true.
+      return
+    endif
+
+    if (gpu_keep_req .and. hadv_mode == 1 .and. vadv_mode /= 3) then
+      gpu_maps_dev = .true.          ! the next transport step continues on the device
+    else
+      ires = c_hadv_get_maps(hadv_h, c_loc(pDispFlds%arM(1,1,1,1,1)), c_loc(moment_x%arM(1,1,1,1,1)), &
+                           & c_loc(moment_y%arM(1,1,1,1,1)), c_loc(moment_z%arM(1,1,1,1,1)))
+      gpu_maps_dev = .false.
+    endif
+    !$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(ix, iy, icol, idep, iSp, iSrc)
+    do iy = 1, ny
+      do ix = 1, nx
+        icol = ix + (iy-1)*nx
+        do iSrc = 1, nSrc
+          pDispFlds%ifColumnValid(iSrc,ix,iy) = (vg_cv(iSrc, icol) /= 0)
+        end do
+        do idep = 1, ndep
+          iSp = vg_deplist(idep)
+          do iSrc = 1, nSrc
+            pDryDep%arM(iSp,iSrc,1,ix,iy) = pDryDep%arM(iSp,iSrc,1,ix,iy) + vg_ddep(iSrc, idep, icol)
+          end do
+        end do
+      end do
+    end do
+    !$OMP END PARALLEL DO
+    do iSrc = 1, nSrc
+      do iSp = 1, nSp
+        garbage(iSrc, iSp) = garbage(iSrc, iSp) + vg_res(iSp, iSrc, 1)
+        bottom_mass(iSrc, iSp, incoming) = bottom_mass(iSrc, iSp, incoming) + vg_res(iSp, iSrc, 2)
+        top_mass(iSrc, iSp, incoming) = top_mass(iSrc, iSp, incoming) + vg_res(iSp, iSrc, 3)
+        bottom_mass(iSrc, iSp, outgoing) = bottom_mass(iSrc, iSp, outgoing) + vg_res(iSp, iSrc, 4)
+        top_mass(iSrc, iSp, outgoing) = top_mass(iSrc, iSp, outgoing) + vg_res(iSp, iSrc, 5)
+      end do
+    end do
+    ifAllMoments = .false.
+    call msg('adv_diffusion_vertical_v5 GPU')
+    call msg('Max Courant for levels on vert (min, mean, max):', (/ minval(cmaxv), sum(cmaxv)/nz, maxval(cmaxv) /))
+    call msg('')
+    ifDone = .true.
+
+  end subroutine adv_diffusion_vertical_v5_gpu
+
+
+  !************************************************************************************
+
+  subroutine vadv_dump_diff(am, ax, ay, az, bm, bx, by, bz, nSp, nSrc, nLev, nx, ny)
+    ! Counts of differing masses / moments and the first differing elements in full precision
+    implicit none
+    integer, intent(in) :: nSp, nSrc, nLev, nx, ny
+    real, dimension(nSp,nSrc,nLev,nx,ny), intent(in) :: am, ax, ay, az, bm, bx, by, bz
+    integer :: iSp, iSrc, iLev, ix, iy, nd(4), nPrint
+    nd = 0
+    nPrint = 0
+    do iy = 1, ny
+      do ix = 1, nx
+        do iLev = 1, nLev
+          do iSrc = 1, nSrc
+            do iSp = 1, nSp
+              if (am(iSp,iSrc,iLev,ix,iy) /= bm(iSp,iSrc,iLev,ix,iy)) nd(1) = nd(1) + 1
+              if (ax(iSp,iSrc,iLev,ix,iy) /= bx(iSp,iSrc,iLev,ix,iy)) nd(2) = nd(2) + 1
+              if (ay(iSp,iSrc,iLev,ix,iy) /= by(iSp,iSrc,iLev,ix,iy)) nd(3) = nd(3) + 1
+              if (az(iSp,iSrc,iLev,ix,iy) /= bz(iSp,iSrc,iLev,ix,iy)) nd(4) = nd(4) + 1
+              if (nPrint < 12 .and. (am(iSp,iSrc,iLev,ix,iy) /= bm(iSp,iSrc,iLev,ix,iy) .or. &
+                                   & ax(iSp,iSrc,iLev,ix,iy) /= bx(iSp,iSrc,iLev,ix,iy) .or. &
+                                   & ay(iSp,iSrc,iLev,ix,iy) /= by(iSp,iSrc,iLev,ix,iy) .or. &
+                                   & az(iSp,iSrc,iLev,ix,iy) /= bz(iSp,iSrc,iLev,ix,iy))) then
+                nPrint = nPrint + 1
+                write(*,'(a,4i5,4es17.9)') 'VDIFF cpu sp lev ix iy m x y z', iSp, iLev, ix, iy, &
+                     & am(iSp,iSrc,iLev,ix,iy), ax(iSp,iSrc,iLev,ix,iy), ay(iSp,iSrc,iLev,ix,iy), az(iSp,iSrc,iLev,ix,iy)
+                write(*,'(a,4i5,4es17.9)') 'VDIFF gpu sp lev ix iy m x y z', iSp, iLev, ix, iy, &
+                     & bm(iSp,iSrc,iLev,ix,iy), bx(iSp,iSrc,iLev,ix,iy), by(iSp,iSrc,iLev,ix,iy), bz(iSp,iSrc,iLev,ix,iy)
+              endif
+            end do
+          end do
+        end do
+      end do
+    end do
+    write(*,'(a,4i10)') 'VDIFF counts m x y z', nd
+  end subroutine vadv_dump_diff
 
 END MODULE advection_eulerian_v5

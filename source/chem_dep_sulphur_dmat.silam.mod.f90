@@ -27,6 +27,7 @@ MODULE chem_dep_sulphur_dmat
   !
   
   public init_chemicals_dmat
+  public dmat_gpu_params   ! GPU column chemistry
   public sulphur_dmat_input_needs
   public transform_dmat
   
@@ -802,6 +803,22 @@ CONTAINS
   end function fu_tla_size_dmat
 
 
+
+
+  subroutine dmat_gpu_params(rules, ifOk, ii, tab, conv)
+    ! GPU column chemistry: ii = (iSO2, iOH, iH2SO4_sl, iSO4w_sl, nIndT, nIndZ), 1-based species
+    implicit none
+    type(Tchem_rules_DMAT_S), intent(in) :: rules
+    logical, intent(out) :: ifOk
+    integer, dimension(:), intent(out) :: ii
+    real, dimension(:), allocatable, intent(out) :: tab
+    real, intent(out) :: conv
+    ifOk = rules%use_mm_oh .and. (.not. rules%use_clim_oh) .and. (.not. rules%use_detailed_sulphur_solubility)
+    ii(1:6) = (/iSO2, iOH, iH2SO4_sl, iSO4w_sl, nIndT, nIndZ/)
+    allocate(tab(nIndT*nIndZ))
+    tab = reshape(rules%SO2_OH_2_SO3(1:nIndT,1:nIndZ), (/nIndT*nIndZ/))
+    conv = rules%conv_SO2_2_SO4_aqua_basic
+  end subroutine dmat_gpu_params
 
 END MODULE chem_dep_sulphur_dmat
 

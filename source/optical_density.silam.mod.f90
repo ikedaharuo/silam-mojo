@@ -24,6 +24,8 @@ MODULE optical_density
   ! Public routines
   !
   public set_optical_density_rules
+  public photoatt_gpu_tables   ! GPU column chemistry
+  public ocd_gpu_params        ! GPU optical column depth
   public defined
   public set_missing
 
@@ -1597,6 +1599,71 @@ if(QEXT .eps. 0.)then
 endif
 
      end subroutine Mie_Approx
+
+
+  subroutine photoatt_gpu_tables(nSp, ext, scat, nRh, ifRh, ifOk)
+    ! GPU column chemistry: the photolysis attenuation LUTs (nSp, nMetOPTlut) and whether RH is used
+    implicit none
+    integer, intent(in) :: nSp
+    real, dimension(:), allocatable, intent(out) :: ext, scat
+    integer, intent(out) :: nRh
+    logical, intent(out) :: ifRh, ifOk
+    ifOk = Photo_ext%defined .and. Photo_scat%defined
+    ifRh = associated(ind_rh)
+    nRh = nMetOPTlut
+    allocate(ext(nSp*nRh), scat(nSp*nRh))
+    if (.not. ifOk) return
+    ext = reshape(Photo_ext%coef(1:nSp,1:nRh), (/nSp*nRh/))
+    scat = reshape(Photo_scat%coef(1:nSp,1:nRh), (/nSp*nRh/))
+  end subroutine photoatt_gpu_tables
+
+
+  !************************************************************************************
+
+  subroutine ocd_gpu_params(ChemRunSetup, rulesOptDns, nSpTr, nOpt, psp, popt, ext, emode, ncoef, ifOk)
+    ! GPU make_optical_column_depth_map: (transport, optical) species pairs in the order of the CPU sum
+    ! (1-based), Extinction_coef%coef(nOpt, ncoef) flattened, per optical species 0 constant, 1 RH,
+    ! 2 temperature dependence. ifOk: no ones adjustment, tables defined, RH / T available as needed.
+    implicit none
+    type(TChemicalRunSetup), intent(in) :: ChemRunSetup
+    type(Toptical_density_rules), intent(in) :: rulesOptDns
+    integer, intent(in) :: nSpTr, nOpt
+    integer, dimension(:), allocatable, intent(out) :: psp, popt, emode
+    real, dimension(:), allocatable, intent(out) :: ext
+    integer, intent(out) :: ncoef
+    logical, intent(out) :: ifOk
+    integer :: i, j, n
+    ncoef = nMetOPTlut
+    n = 0
+    do i = 1, nSpTr
+      n = n + ChemRunSetup%refsTransp2opt(i)%nRefSpecies
+    end do
+    allocate(psp(max(n,1)), popt(max(n,1)), emode(max(nOpt,1)), ext(max(nOpt*ncoef,1)))
+    n = 0
+    do i = 1, nSpTr
+      do j = 1, ChemRunSetup%refsTransp2opt(i)%nRefSpecies
+        n = n + 1
+        psp(n) = i
+        popt(n) = ChemRunSetup%refsTransp2opt(i)%indSpeciesTo(j)
+      end do
+    end do
+    ifOk = Extinction_coef%defined .and. .not. rulesOptDns%ifUseOnes
+    if (.not. ifOk) return
+    ifOk = size(Extinction_coef%coef, 1) >= nOpt .and. size(Extinction_coef%coef, 2) >= ncoef
+    if (.not. ifOk) return
+    ext(1:nOpt*ncoef) = reshape(Extinction_coef%coef(1:nOpt, 1:ncoef), (/nOpt*ncoef/))
+    do i = 1, nOpt
+      emode(i) = 0
+      if (Extinction_coef%ifTDepSp(i)) then
+        emode(i) = 2
+        if (.not. rulesOptDns%ifTDep) ifOk = .false.
+      endif
+      if (Extinction_coef%ifRhDepSp(i)) then
+        emode(i) = 1
+        if (.not. rulesOptDns%ifRelHumidDep) ifOk = .false.
+      endif
+    end do
+  end subroutine ocd_gpu_params
 
 END MODULE optical_density
 

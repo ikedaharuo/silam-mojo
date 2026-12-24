@@ -32,6 +32,7 @@ module photolysis
   public test_lut_rates_full
 
   public init_photolysis_lut
+  public photo_gpu_tables, fu_photo_season0, fu_photo_toa_scaling   ! GPU column chemistry
   public init_photolysis_lut_old
   public get_photorates_column
 
@@ -2130,5 +2131,68 @@ contains
 
 
 
+
+
+  !************************************************************************************
+
+  subroutine photo_gpu_tables(slots, dims, regs, lut, atmp, atmo3, sza, o3, alb)
+    ! GPU column chemistry: the LUT restricted to the reactions in slots (LUT reaction index per slot,
+    ! other values: not in the LUT), dims = (nreg, nsea, nalb, no3, nsza, npr), regs = (sp, sm, tr, nm, np)
+    implicit none
+    integer, dimension(:), intent(in) :: slots
+    integer, dimension(:), intent(out) :: dims, regs
+    real, dimension(:), allocatable, intent(out) :: lut, atmp, atmo3, sza, o3, alb
+    integer :: ns, s, ir, ise, ia, io, iz, ip, k
+    ns = size(slots)
+    dims(1:6) = (/num_regions, num_seasons, lut_size_alb, lut_size_o3, lut_size_sza, num_lut_levs/)
+    regs(1:5) = (/ind_sp, ind_sm, ind_tr, ind_nm, ind_np/)
+    allocate(lut(ns*num_regions*num_seasons*lut_size_alb*lut_size_o3*lut_size_sza*num_lut_levs))
+    lut = 0.0
+    k = 0
+    do ip = 1, num_lut_levs
+      do iz = 1, lut_size_sza
+        do io = 1, lut_size_o3
+          do ia = 1, lut_size_alb
+            do ise = 1, num_seasons
+              do ir = 1, num_regions
+                do s = 1, ns
+                  k = k + 1
+                  if (slots(s) >= 1 .and. slots(s) <= num_reactions) &
+                     & lut(k) = lut_data(slots(s), ir, ise, ia, io, iz, ip)
+                end do
+              end do
+            end do
+          end do
+        end do
+      end do
+    end do
+    allocate(atmp(num_regions*num_seasons*num_lut_levs), atmo3(num_regions*num_seasons*num_lut_levs))
+    atmp = reshape(atm_press(1:num_regions,1:num_seasons,1:num_lut_levs), (/size(atmp)/))
+    atmo3 = reshape(atm_o3_cuml(1:num_regions,1:num_seasons,1:num_lut_levs), (/size(atmo3)/))
+    allocate(sza(lut_size_sza), o3(lut_size_o3), alb(lut_size_alb))
+    sza = lut_sza_rad(1:lut_size_sza)
+    o3 = lut_o3(1:lut_size_o3)
+    alb = lut_alb(1:lut_size_alb)
+  end subroutine photo_gpu_tables
+
+  integer function fu_photo_season0(now) result(ind)
+    ! 0-based season index of the LUT, as month_to_season in get_photorates_column
+    implicit none
+    type(silja_time), intent(in) :: now
+    select case(fu_mon(now))
+      case (3,4,5,6,7,8)
+        ind = ind_summer - 1
+      case default
+        ind = ind_winter - 1
+    end select
+  end function fu_photo_season0
+
+  real function fu_photo_toa_scaling(now) result(toa_scaling)
+    implicit none
+    type(silja_time), intent(in) :: now
+    integer :: julian_day
+    julian_day = fu_julian_date(now)
+    toa_scaling = 1 + 0.034 * cos(2*3.14159 * julian_day / 365.25)
+  end function fu_photo_toa_scaling
 
 end module photolysis

@@ -52,6 +52,7 @@ MODULE materials
   public get_reaction_parameters
   public fu_gas_deposition_param
   public fu_aerosol_param
+  public get_wet_particle_param   ! GPU port: parameters of fu_wet_particle_simple
   public defined
   public report
 
@@ -2094,6 +2095,20 @@ CONTAINS
     type(Taerosol_param), pointer:: AerData
     AerData => material%aerosol_param
   end function fu_aerosol_param
+
+  !====================================================================
+  subroutine get_wet_particle_param(material, ifAerosolPossible, dens, alpha, beta, deliq)
+    ! The material parameters used by fu_wet_particle_simple (for the GPU settling)
+    implicit none
+    type(silam_material), intent(in) :: material
+    logical, intent(out) :: ifAerosolPossible
+    real, intent(out) :: dens, alpha, beta, deliq
+    ifAerosolPossible = material%ifAerosolPossible
+    dens = material%aerosol_param%dry_part_density
+    alpha = material%aerosol_param%humidity_growth_alpha
+    beta = material%aerosol_param%humidity_growth_beta
+    deliq = material%aerosol_param%deliquescence_humidity
+  end subroutine get_wet_particle_param
 
   !====================================================================
   real function fu_scavenging_scale_gas_rain(material)

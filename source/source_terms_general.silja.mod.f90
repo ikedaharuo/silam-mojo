@@ -58,6 +58,7 @@ MODULE source_terms_general
   use source_terms_soil_NO
 
   use ieee_arithmetic
+  use, intrinsic :: iso_c_binding, only: c_ptr, c_null_ptr, c_associated, c_loc, c_int32_t, c_int64_t
 
   IMPLICIT NONE
   
@@ -75,6 +76,8 @@ MODULE source_terms_general
   public fu_if_dump_emission_flux
   public dump_emission_mass_map ! into time-resolving area source
   public close_emission_dump
+  public gpu_emis_setup         ! GPU emission of the cell-list area sources: static data (once)
+  public set_gpu_emis_step      ! GPU emission on/off for the next inject_emission_eulerian
   PUBLIC fu_name
   PUBLIC fu_start_time
   PUBLIC fu_end_time
@@ -290,6 +293,44 @@ MODULE source_terms_general
   integer, public, parameter :: iSrcTimeZoneId = 1124 ! Separate sources according to names and sectors
 
   real(r8k), private, allocatable, target :: dInjectedMassThread(:,:) !nThreads, nSpeciesEmit
+
+  !
+  ! GPU emission: the cell-list area sources are injected on the device straight into the transport
+  ! maps (lib_hadv.mojo, emis_*); the other sources go through mapEmis as before and are handed to
+  ! the same kernel, which then does emis2transpMap_Euler_speciesMmt.
+  !
+  type(c_ptr), private, save :: gpu_emis_h = c_null_ptr   ! emission state on the device
+  type(c_ptr), private, save :: gpu_emis_hs = c_null_ptr  ! transport state (owns the maps)
+  logical, private, save :: gpu_emis_on = .false.         ! the current injection goes to the device
+  integer, private, save :: gpu_emis_ntz = 0, gpu_emis_nspe = 0, gpu_emis_ndescr = 0
+  integer, dimension(:), allocatable, private, save :: ge_nD, ge_dB
+  integer(4), dimension(:), allocatable, target, private, save :: ge_srcs, ge_tzs, ge_othStart, ge_othSp
+  real(4), dimension(:), allocatable, target, private, save :: ge_dscm, ge_tday, ge_othV
+  real(r8k), dimension(:), allocatable, target, private, save :: ge_fmi
+
+  interface
+    function c_emis_create(hs, nent, nval, nsrc, ndescr, ndsp, nspe, nref, ntz, &
+                         & colstart, entsrc, entval, enttz, entp, cellval, srci, srcf, srclev, &
+                         & dsci, dsct, dspi, dspf, refstart, refsp, reffr) bind(C, name='emis_create') result(h)
+      import :: c_ptr, c_int32_t, c_int64_t
+      type(c_ptr), value :: hs
+      integer(c_int64_t), value :: nent, nval
+      integer(c_int32_t), value :: nsrc, ndescr, ndsp, nspe, nref, ntz
+      type(c_ptr), value :: colstart, entsrc, entval, enttz, entp, cellval, srci, srcf, srclev, &
+                          & dsci, dsct, dspi, dspf, refstart, refsp, reffr
+      type(c_ptr) :: h
+    end function c_emis_create
+    function c_emis_run(hs, es, mon, srcs, dscm, tzs, tday, noth, othstart, othsp, othv, fmi) &
+                                                              & bind(C, name='emis_run') result(r)
+      import :: c_ptr, c_int32_t, c_int64_t
+      type(c_ptr), value :: hs, es
+      integer(c_int32_t), value :: mon
+      type(c_ptr), value :: srcs, dscm, tzs, tday
+      integer(c_int64_t), value :: noth
+      type(c_ptr), value :: othstart, othsp, othv, fmi
+      integer(c_int32_t) :: r
+    end function c_emis_run
+  end interface
 
 
   CONTAINS
@@ -5589,6 +5630,7 @@ call msg('Dumping Px')
     real :: fTmp
     real(r8k), dimension(:), pointer :: fMassInjectedThread
     character(len=*), parameter :: sub_name = 'inject_emission_eulerian'
+    character(len=24) :: chEmCnt
 
     !$ if (.not. allocated(dInjectedMassThread)) then
          nThreads = 1
@@ -5658,6 +5700,15 @@ call msg('Dumping Px')
     
     islotStart => fu_work_int_array(2*em_src%n_area)
     islotEnd   => islotStart(em_src%n_area+1:2*em_src%n_area)
+    ! Cell lists split into the OpenMP stripes once (each thread then visits only its own cells)
+    iTmp = 1
+    !$ iTmp = omp_get_max_threads()
+    do iSrc=1,em_src%n_area
+      if (.not. em_src%a_ptr(iSrc)%a_src%ifFieldGiven) &
+                    & call prepare_area_src_stripes(em_src%a_ptr(iSrc)%a_src, iTmp)
+    enddo
+
+    chEmCnt = 'emis_area_cellist'; call start_count(chCounterNm = chEmCnt)
     fWork => fu_work_array(em_src%n_area*max_descriptors_in_source)
     fMassTimeCommon(1:max_descriptors_in_source, 1:em_src%n_area) => &
            &  fWork(1:max_descriptors_in_source  * em_src%n_area) 
@@ -5667,7 +5718,7 @@ call msg('Dumping Px')
     !$OMP &           met_buf, now, timestep, ifSpeciesMoment, fMassInjected, &
     !$OMP &           interpCoefMeteo2DispHoriz, islotEnd,  fMassTimeCommon, &
     !$OMP &           ifMetHorizInterp, interpCoefMeteo2DispVert, ifMetVertInterp, &
-    !$OMP &           nThreads, ny_dispersion, error, dinjectedmassthread, islotStart) &
+    !$OMP &           nThreads, ny_dispersion, error, dinjectedmassthread, islotStart, gpu_emis_on) &
     !$OMP & private (iSrc, iThread, iTmp, fMassInjectedThread) 
     !$OMP 
     !$OMP MASTER
@@ -5700,9 +5751,9 @@ call msg('Dumping Px')
     
     !$OMP BARRIER
 
-    ! Inject stripes
+    ! Inject stripes (GPU mode: on the device, after the other sources)
     do iSrc=1,em_src%n_area                                        !========== AREA with no field
-      if(error) cycle
+      if(error .or. gpu_emis_on) cycle
       if (.not. em_src%a_ptr(iSrc)%a_src%ifFieldGiven ) then
           if (islotStart(iSrc) >= iSlotEnd(iSrc)) cycle
           call inject_emission_area_source_cellist(em_src%a_ptr(iSrc)%a_src, &
@@ -5719,6 +5770,7 @@ call msg('Dumping Px')
       endif
     enddo
     !$OMP END PARALLEL
+    if (gpu_emis_on) call gpu_emis_pack_step(em_src, now, fMassTimeCommon, islotStart, islotEnd)
     call free_work_array(islotStart)
     call free_work_array(fWork)
 
@@ -5730,6 +5782,8 @@ call msg('Dumping Px')
     if(error)return
 
 
+    chEmCnt = 'emis_area_cellist'; call stop_count(chCounterNm = chEmCnt)
+    chEmCnt = 'emis_other_sources'; call start_count(chCounterNm = chEmCnt)
     do iSrc=1,em_src%n_area                                        !========== AREA With field
       if ( em_src%a_ptr(iSrc)%a_src%ifFieldGiven ) then
         call inject_emission_area_source_field(em_src%a_ptr(iSrc)%a_src, &
@@ -5900,6 +5954,11 @@ call msg('Dumping Px')
       if(error)return
     end do
 
+    if (gpu_emis_on) then
+      call gpu_emis_inject(mapEmis, mapCoordX_emis, mapCoordY_emis, mapCoordZ_emis, now, fMassInjected)
+      if (error) return
+    endif
+
     !!! Save emission massmap if needed
     if (fu_sec(timestep) > 0) then
       if (defined(tla_traj)) then 
@@ -5914,7 +5973,238 @@ call msg('Dumping Px')
 
 !call msg('Grand total of emission map after emission:',sum(mapEmis%arM(:,:,:,:,:)))
 
+    chEmCnt = 'emis_other_sources'; call stop_count(chCounterNm = chEmCnt)
   end subroutine inject_emission_eulerian
+
+
+  !****************************************************************************************
+
+  subroutine set_gpu_emis_step(ifOn)
+    ! The next inject_emission_eulerian puts the cell-list area sources and the merge on the device
+    implicit none
+    logical, intent(in) :: ifOn
+    gpu_emis_on = ifOn .and. c_associated(gpu_emis_h)
+  end subroutine set_gpu_emis_step
+
+  !****************************************************************************************
+
+  subroutine gpu_emis_setup(em_src, hs, nSpEmis, refStart, refSp, refFr, ifOk)
+    !
+    ! Packs the cell-list area sources once and uploads them (lib_hadv.mojo emis_create). The cells
+    ! are ordered by column, then source, then cell: each column sees its sources in the CPU order.
+    ! refStart/refSp/refFr: emission -> transport species references (zero-based CSR).
+    !
+    implicit none
+    TYPE(silam_source), INTENT(in) :: em_src
+    type(c_ptr), intent(in) :: hs
+    integer, intent(in) :: nSpEmis
+    integer(4), dimension(:), intent(in), target :: refStart, refSp
+    real(4), dimension(:), intent(in), target :: refFr
+    logical, intent(out) :: ifOk
+
+    integer, dimension(:), allocatable :: nC, nS
+    integer(4), dimension(:), allocatable, target :: colstart, entsrc, entval, enttz, srcI, dscI, dspI, nxt
+    real(4), dimension(:), allocatable, target :: entp, cellval, srcF, srcLev, dscT, dspF
+    integer(4), dimension(:), allocatable :: cCol, cTz
+    real(4), dimension(:), allocatable :: cP
+    integer :: iSrc, nA, nz, ncol, nEnt, nVal, nDescr, nDsp, iCell, iPass, e, vB, dB, sB, c, i, nCmax
+    logical :: ok
+
+    ifOk = .false.
+    gpu_emis_h = c_null_ptr
+    nA = em_src%n_area
+    nz = nz_dispersion
+    ncol = nx_dispersion * ny_dispersion
+    if (nA < 1) return
+    allocate(nC(nA), nS(nA), ge_nD(nA), ge_dB(nA))
+    nEnt = 0; nVal = 0; nDescr = 0; nDsp = 0; nCmax = 1
+    do iSrc = 1, nA
+      call gpu_area_src_sizes(em_src%a_ptr(iSrc)%a_src, nC(iSrc), ge_nD(iSrc), nS(iSrc), ok)
+      if (.not. ok) then
+        call msg('GPU emission: unsupported area source (field, ABL, varying levels...), CPU emission', iSrc)
+        deallocate(nC, nS, ge_nD, ge_dB)
+        return
+      endif
+      ge_dB(iSrc) = nDescr
+      nEnt = nEnt + nC(iSrc)
+      nVal = nVal + nC(iSrc) * ge_nD(iSrc)
+      nDescr = nDescr + ge_nD(iSrc)
+      nDsp = nDsp + nS(iSrc)
+      nCmax = max(nCmax, nC(iSrc))
+    end do
+    call msg('GPU emission: area sources, cells, cell values, descriptors, descriptor species:', &
+           & (/nA, nEnt, nVal, nDescr, nDsp/))
+
+    allocate(colstart(ncol+1), nxt(ncol), entsrc(max(nEnt,1)), entval(max(nEnt,1)), enttz(max(nEnt,1)), &
+           & entp(2*max(nEnt,1)), cellval(max(nVal,1)), srcI(4*nA), srcF(3*nA), srcLev(2*nz*nA), &
+           & dscI(2*max(nDescr,1)), dscT(43*max(nDescr,1)), dspI(max(nDsp,1)), dspF(max(nDsp,1)), &
+           & cCol(nCmax), cTz(nCmax), cP(2*nCmax))
+    colstart = 0
+    do iPass = 1, 2
+      vB = 0; dB = 0; sB = 0
+      do iSrc = 1, nA
+        call gpu_area_src_fill(em_src%a_ptr(iSrc)%a_src, nz, dB, sB, vB, &
+                             & cCol, cP, cTz, cellval, srcI(4*iSrc-3:4*iSrc), srcF(3*iSrc-2:3*iSrc), &
+                             & srcLev(2*nz*(iSrc-1)+1:2*nz*iSrc), dscI(2*dB+1:2*(dB+ge_nD(iSrc))), &
+                             & dscT(43*dB+1:43*(dB+ge_nD(iSrc))), dspI(sB+1:sB+nS(iSrc)), dspF(sB+1:sB+nS(iSrc)))
+        do iCell = 1, nC(iSrc)
+          c = cCol(iCell)
+          if (iPass == 1) then
+            colstart(c+2) = colstart(c+2) + 1
+          else
+            nxt(c+1) = nxt(c+1) + 1
+            e = nxt(c+1)                          ! one-based
+            entsrc(e) = iSrc - 1
+            entval(e) = vB + (iCell-1) * ge_nD(iSrc)
+            enttz(e) = cTz(iCell)
+            entp(2*e-1) = cP(2*iCell-1)
+            entp(2*e) = cP(2*iCell)
+          endif
+        end do
+        vB = vB + nC(iSrc) * ge_nD(iSrc)
+        dB = dB + ge_nD(iSrc)
+        sB = sB + nS(iSrc)
+      end do
+      if (iPass == 1) then
+        do i = 2, ncol+1
+          colstart(i) = colstart(i) + colstart(i-1)
+        end do
+        nxt(1:ncol) = colstart(1:ncol)
+      endif
+    end do
+
+    gpu_emis_ntz = number_of_time_zones
+    gpu_emis_nspe = nSpEmis
+    gpu_emis_ndescr = nDescr
+    gpu_emis_h = c_emis_create(hs, int(nEnt, c_int64_t), int(nVal, c_int64_t), int(nA, c_int32_t), &
+                             & int(nDescr, c_int32_t), int(nDsp, c_int32_t), int(nSpEmis, c_int32_t), &
+                             & int(refStart(nSpEmis+1), c_int32_t), int(gpu_emis_ntz, c_int32_t), &
+                             & c_loc(colstart), c_loc(entsrc), c_loc(entval), c_loc(enttz), c_loc(entp), &
+                             & c_loc(cellval), c_loc(srcI), c_loc(srcF), c_loc(srcLev), c_loc(dscI), &
+                             & c_loc(dscT), c_loc(dspI), c_loc(dspF), c_loc(refStart), c_loc(refSp), c_loc(refFr))
+    if (.not. c_associated(gpu_emis_h)) then
+      call msg_warning('GPU emission state not created, CPU emission', 'gpu_emis_setup')
+      return
+    endif
+    gpu_emis_hs = hs
+    if (allocated(ge_srcs)) deallocate(ge_srcs, ge_tzs, ge_dscm, ge_tday, ge_othStart, ge_fmi)
+    allocate(ge_srcs(3*nA), ge_tzs(2*max(gpu_emis_ntz,1)), ge_dscm(max(nDescr,1)), ge_tday(ncol), &
+           & ge_othStart(ncol*nz+1), ge_fmi(nSpEmis))
+    ge_tzs = 0
+    ifOk = .true.
+  end subroutine gpu_emis_setup
+
+  !****************************************************************************************
+
+  subroutine gpu_emis_pack_step(em_src, now, fMassTimeCommon, islotStart, islotEnd)
+    ! Per-step state of the area sources (activity, time zones, time-slot mass factors, temperature)
+    implicit none
+    TYPE(silam_source), INTENT(in) :: em_src
+    type(silja_time), intent(in) :: now
+    real, dimension(:,:), intent(in) :: fMassTimeCommon
+    integer, dimension(:), intent(in) :: islotStart, islotEnd
+    integer :: iSrc, iSecWeek
+    real, dimension(:), pointer :: pT
+
+    call gpu_area_tz_table(now, iSecWeek, ge_tzs)
+    do iSrc = 1, em_src%n_area
+      call gpu_area_src_step(em_src%a_ptr(iSrc)%a_src, now, islotStart(iSrc), islotEnd(iSrc), iSecWeek, &
+                           & ge_srcs(3*iSrc-2:3*iSrc))
+      if (ge_nD(iSrc) > 0) ge_dscm(ge_dB(iSrc)+1:ge_dB(iSrc)+ge_nD(iSrc)) = fMassTimeCommon(1:ge_nD(iSrc), iSrc)
+    end do
+    pT => fu_daily_tempr2m_ptr()
+    if (associated(pT)) then
+      ge_tday(1:size(ge_tday)) = pT(1:size(ge_tday))
+    else
+      ge_tday = 0.
+    endif
+  end subroutine gpu_emis_pack_step
+
+  !****************************************************************************************
+
+  subroutine gpu_emis_inject(mapEmis, mapPx, mapPy, mapPz, now, fMassInjected)
+    !
+    ! Hands what the other sources put into mapEmis (only valid columns and levels can hold any,
+    ! as emis2transpMap_Euler_speciesMmt reads) to the device and clears it, then runs the area
+    ! cell lists and the merge into the transport maps on the device.
+    !
+    implicit none
+    type(Tmass_map), intent(inout) :: mapEmis, mapPx, mapPy, mapPz
+    type(silja_time), intent(in) :: now
+    real(r8k), dimension(:), intent(inout) :: fMassInjected
+    integer :: nx, ny, nz, nspe, ix, iy, iz, iSp, k, tid, nthr, noth
+    integer(c_int32_t) :: ires
+    character(len=24) :: chEmCnt
+
+    chEmCnt = 'emis_gpu_pack_other'; call start_count(chCounterNm = chEmCnt)
+    nx = mapEmis%nx; ny = mapEmis%ny; nz = mapEmis%n3D; nspe = mapEmis%nSpecies
+    nthr = nx * ny * nz
+    ge_othStart(1) = 0
+    !$OMP PARALLEL DO default(shared) private(ix, iy, iz, iSp, k, tid) collapse(2)
+    do iy = 1, ny
+      do ix = 1, nx
+        do iz = 1, nz
+          tid = (ix - 1 + nx * (iy - 1)) * nz + iz - 1
+          k = 0
+          if (mapEmis%ifColumnValid(1,ix,iy) .and. mapEmis%ifGridValid(iz,1)) then
+            do iSp = 1, nspe
+              if (mapEmis%arM(iSp,1,iz,ix,iy) /= 0. .or. mapPx%arM(iSp,1,iz,ix,iy) /= 0. .or. &
+                & mapPy%arM(iSp,1,iz,ix,iy) /= 0. .or. mapPz%arM(iSp,1,iz,ix,iy) /= 0.) k = k + 1
+            end do
+          endif
+          ge_othStart(tid+2) = k
+        end do
+      end do
+    end do
+    !$OMP END PARALLEL DO
+    do k = 2, nthr + 1
+      ge_othStart(k) = ge_othStart(k) + ge_othStart(k-1)
+    end do
+    noth = ge_othStart(nthr+1)
+    if (.not. allocated(ge_othSp)) allocate(ge_othSp(1), ge_othV(4))
+    if (size(ge_othSp) < noth) then
+      deallocate(ge_othSp, ge_othV)
+      allocate(ge_othSp(noth + noth/4 + 1024), ge_othV(4*(noth + noth/4 + 1024)))
+    endif
+    !$OMP PARALLEL DO default(shared) private(ix, iy, iz, iSp, k, tid) collapse(2)
+    do iy = 1, ny
+      do ix = 1, nx
+        do iz = 1, nz
+          tid = (ix - 1 + nx * (iy - 1)) * nz + iz - 1
+          k = ge_othStart(tid+1)
+          if (ge_othStart(tid+2) == k) cycle
+          do iSp = 1, nspe
+            if (mapEmis%arM(iSp,1,iz,ix,iy) /= 0. .or. mapPx%arM(iSp,1,iz,ix,iy) /= 0. .or. &
+              & mapPy%arM(iSp,1,iz,ix,iy) /= 0. .or. mapPz%arM(iSp,1,iz,ix,iy) /= 0.) then
+              k = k + 1
+              ge_othSp(k) = iSp - 1
+              ge_othV(4*k-3) = mapEmis%arM(iSp,1,iz,ix,iy)
+              ge_othV(4*k-2) = mapPx%arM(iSp,1,iz,ix,iy)
+              ge_othV(4*k-1) = mapPy%arM(iSp,1,iz,ix,iy)
+              ge_othV(4*k) = mapPz%arM(iSp,1,iz,ix,iy)
+              mapEmis%arM(iSp,1,iz,ix,iy) = 0.
+              mapPx%arM(iSp,1,iz,ix,iy) = 0.
+              mapPy%arM(iSp,1,iz,ix,iy) = 0.
+              mapPz%arM(iSp,1,iz,ix,iy) = 0.
+            endif
+          end do
+        end do
+      end do
+    end do
+    !$OMP END PARALLEL DO
+    chEmCnt = 'emis_gpu_pack_other'; call stop_count(chCounterNm = chEmCnt)
+
+    chEmCnt = 'emis_gpu_run'; call start_count(chCounterNm = chEmCnt)
+    ires = c_emis_run(gpu_emis_hs, gpu_emis_h, int(fu_mon(now) - 1, c_int32_t), c_loc(ge_srcs), &
+                    & c_loc(ge_dscm), c_loc(ge_tzs), c_loc(ge_tday), int(noth, c_int64_t), &
+                    & c_loc(ge_othStart), c_loc(ge_othSp), c_loc(ge_othV), c_loc(ge_fmi))
+    chEmCnt = 'emis_gpu_run'; call stop_count(chCounterNm = chEmCnt)
+    if (ires /= 0) then
+      call set_error('emis_run failed', 'gpu_emis_inject')
+      return
+    endif
+    fMassInjected(1:gpu_emis_nspe) = fMassInjected(1:gpu_emis_nspe) + ge_fmi(1:gpu_emis_nspe)
+  end subroutine gpu_emis_inject
 
 
   !****************************************************************************************

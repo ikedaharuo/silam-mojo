@@ -104,6 +104,7 @@ contains
          & first_output_step
     type(silja_shopping_list), pointer :: pShpLst, pOutput_dyn_shopping_list, pOutput_stat_shopping_list
     type(Tmass_map), pointer :: pOptDepth, pTranspMass, pTranspXm,  pTranspYm,  pTranspZm
+    type(Tmass_map), pointer :: pConcGpu   ! GPU resident maps: what the output reads
     type(silja_time) :: reftime
     type(silja_interval) :: periodTmp
     type(silam_species), dimension(:), pointer :: pSpecies
@@ -230,6 +231,10 @@ contains
       command_string = 'Output'
       call start_count(chCounterNm = command_string)
       if (simrules%if_make_output) then 
+        if (simrules%ifRunDispersion) then   ! GPU resident maps: the output reads the host copy
+          pConcGpu => fu_concMM_ptr(cloud)
+          call gpu_cloud_maps_to_host(cloud, fu_output_mm_lowest_only(OutVars, pConcGpu))
+        endif
         call collect_output( meteo_ptr,  &
                           & disp_buf_ptr, output_buf_ptr, cloud, now, &
                           & OutDef, OutVars, wdr, simRules%timestep, simrules%dynamicsRules%simulation_type, &
@@ -266,6 +271,7 @@ contains
       CALL SYSTEM_CLOCK(time_counters(4))  !! Count time
       ! Handle perturbations, if any:
       if (have_perturbs) then
+        call gpu_cloud_maps_to_host(cloud, .false.)
         call apply_perturbations(cloud, disp_buf_ptr, perturbations, simrules%darules%interval_btwn_assim, wdr, OutDef)
         if (error) return
         have_perturbs = .false.
@@ -329,6 +335,7 @@ contains
         ifCalculate = .not. fu_low_mass_thres_defined(simrules%chemicalRules, &
                                                     & ifforward=.not. simrules%if_invert_substeps)
         if(ifCalculate)then
+          call gpu_cloud_maps_to_host(cloud, .false.)
           if(simrules%if_invert_substeps)then
             if(obs_ptrs%hasObservations)then
               !
@@ -517,6 +524,7 @@ contains
         CALL SYSTEM_CLOCK(time_counters(19))  !! Count time
         if(associated(simRules%chemicalRules%ChemRunSetup%mapVolume2NumberCnc))then
           call msg("Flipping flip_moment_and_basic_var_*")
+          call gpu_cloud_maps_to_host(cloud, .false.)
           if(fu_if_eulerian_present(simRules%dynamicsRules%simulation_type))then
             call flip_moment_and_basic_var_Euler( &
                                  & simRules%chemicalRules%ChemRunSetup%mapVolume2NumberCnc, &
@@ -559,6 +567,7 @@ contains
 
           CALL SYSTEM_CLOCK(time_counters(21))  !! Count time
           call msg_test('Computing now-time emission (dispersion supplementary)')
+          call set_gpu_emis_allowed(.not. fu_if_emission_in_output(OutDef))
           call set_dynamic_emission(cloud, &
                                   & em_source, &
                                   & meteo_ptr, disp_buf_ptr, &
@@ -629,6 +638,7 @@ contains
         if (obs_ptrs%hasObservations .and. simrules%if_invert_substeps) then
           command_string = 'da_observations'
           call start_count(chCounterNm = command_string)
+          call gpu_cloud_maps_to_host(cloud, .false.)
           call injectAll(obs_ptrs, cloud, meteo_ptr, disp_buf_ptr,&
                        & simRules%chemicalRules, simRules%dynamicsRules, simRules%timestep, now)
           if (debug_level > 0) then
@@ -756,6 +766,7 @@ contains
           ! removed asap.
           !
         CALL SYSTEM_CLOCK(time_counters(33))  !! Count time
+          call gpu_cloud_maps_to_host(cloud, .false.)
           call observeAll(obs_ptrs, cloud, meteo_ptr, disp_buf_ptr, simRules%chemicalRules, &
                         & simRules%dynamicsRules, &
                         & simRules%timestep, now, fu_eruption_height(perturbations))
@@ -826,6 +837,7 @@ contains
       call msg("total_loop (us)", int(sum(time_counters(1:37))/(time_counters(39)/1000000)))
       
     END DO loop_over_time !************* TIME LOOP
+    if (simRules%ifRunDispersion) call gpu_cloud_maps_to_host(cloud, .false.)   ! GPU resident maps back
 
     if(simRules%ifRunDispersion)then
       if (fu_sec(simRules%timestep) > 0) then

@@ -36,6 +36,8 @@ module chemistry_manager
   use aer_dyn_VBS
   use ini_boundary_conditions
   
+  use, intrinsic :: iso_c_binding, only : c_ptr, c_null_ptr, c_float, c_double, c_int32_t, c_int64_t, &
+                                         & c_loc, c_f_pointer, c_associated
   !$use omp_lib
 
   implicit none
@@ -78,6 +80,8 @@ module chemistry_manager
   public point_low_mass_thresholds
   public fu_low_mass_thres_defined
   public get_tla_chemistry
+  public fu_ccol_resident            ! transform_maps runs on the device maps (GPU column chemistry)
+  public ccol_optical_column_depth   ! the optical column depth on the GPU (or checked against the CPU)
   ! Private functions
   !
   private init_chemisryStuff
@@ -108,6 +112,85 @@ module chemistry_manager
   integer, private, parameter :: LowMassThreshUseDefault  = 11001 ! from Chemicals
   integer, private, parameter :: LowMassThreshUseConst = 11002 ! one_size_fits_all
   real, public, parameter :: fLowMassThreshConstant = 1e-20
+
+  !
+  ! GPU column chemistry (silam-gpu adv/chemcol.mojo): pass 1 (photolysis, DMAT, CB5 packing), the CB5
+  ! solver and pass 2 (CB5 unpacking, SIMPLE + VBS, mass check, 2018 scavenging) of transform_maps on the
+  ! device. SILAM_GPU_CHEMCOL=1: run there; =check: run both and compare. Needs the shared GPU CB5 solver.
+  !
+  integer, private, save :: ccol_state = 0        ! 0 undecided, 1 run, 2 check, -1 off
+  integer, private, save :: ccol_ocd_state = 0    ! optical column depth: 0 undecided, 1 GPU, -1 CPU
+  type(c_ptr), private, save :: ccol_cs = c_null_ptr
+  logical, private, save :: ccol_dev_init = .false.
+  integer, private, save :: ccol_nsp, ccol_nz, ccol_ncol, ccol_nmet, ccol_nsl, ccol_nvar, ccol_nph
+  real, private, save :: ccol_m2m
+  real(c_float), private, pointer, save :: ccol_met(:,:,:) => null(), ccol_colf(:,:) => null(), &
+       & ccol_vol(:,:) => null(), ccol_att(:,:) => null(), ccol_wd(:,:) => null(), ccol_hst(:,:) => null()
+  integer(c_int32_t), private, pointer, save :: ccol_cv(:) => null(), ccol_err(:) => null()
+  real(c_double), private, pointer, save :: ccol_gsum(:) => null()
+  ! check mode: the GPU results of pass 1 and the host state before pass 2
+  real, private, dimension(:,:), allocatable, save :: ccg_conc, ccg_fix, ccg_met, ccg_photo, ccg_att, ccg_wd0
+  real, private, dimension(:), allocatable, save :: ccg_hst, ccg_vol, ccg_map, ccg_sl, ccg_garb0
+
+  interface
+    function c_ccol_create(hs, cbh, ncol, nz, nsp, nmet, nsl, nip, ip, nfp, fp, nft, ft) &
+           & bind(C, name='ccol_create') result(r)
+      import :: c_ptr, c_int32_t, c_int64_t
+      type(c_ptr), value :: hs, cbh, ip, fp, ft
+      integer(c_int64_t), value :: ncol, nft
+      integer(c_int32_t), value :: nz, nsp, nmet, nsl, nip, nfp
+      integer(c_int64_t) :: r
+    end function c_ccol_create
+    function c_ccol_host_ptr(cs, which) bind(C, name='ccol_host_ptr') result(p)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: cs
+      integer(c_int32_t), value :: which
+      type(c_ptr) :: p
+    end function c_ccol_host_ptr
+    function c_ccol_put(hs, cs, what) bind(C, name='ccol_put') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: hs, cs
+      integer(c_int32_t), value :: what
+      integer(c_int32_t) :: r
+    end function c_ccol_put
+    function c_ccol_sl(hs, cs, buf, up) bind(C, name='ccol_sl') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: hs, cs, buf
+      integer(c_int32_t), value :: up
+      integer(c_int32_t) :: r
+    end function c_ccol_sl
+    function c_ccol_run(hs, cs, cbh, mode, dt, ch4b, toa, season) bind(C, name='ccol_run') result(r)
+      import :: c_ptr, c_int32_t, c_float
+      type(c_ptr), value :: hs, cs, cbh
+      integer(c_int32_t), value :: mode, season
+      real(c_float), value :: dt, ch4b, toa
+      integer(c_int32_t) :: r
+    end function c_ccol_run
+    function c_ccol_get_dev(hs, cs, cbh, which, dst) bind(C, name='ccol_get_dev') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: hs, cs, cbh, dst
+      integer(c_int32_t), value :: which
+      integer(c_int32_t) :: r
+    end function c_ccol_get_dev
+    function c_ccol_ocd_setup(hs, cs, nopt, npair, psp, popt, ncoef, ext, emode) &
+           & bind(C, name='ccol_ocd_setup') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: hs, cs, psp, popt, ext, emode
+      integer(c_int32_t), value :: nopt, npair, ncoef
+      integer(c_int32_t) :: r
+    end function c_ccol_ocd_setup
+    function c_ccol_ocd(hs, cs, dst) bind(C, name='ccol_ocd') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: hs, cs, dst
+      integer(c_int32_t) :: r
+    end function c_ccol_ocd
+    function c_ccol_map(hs, buf, up) bind(C, name='ccol_map') result(r)
+      import :: c_ptr, c_int32_t
+      type(c_ptr), value :: hs, buf
+      integer(c_int32_t), value :: up
+      integer(c_int32_t) :: r
+    end function c_ccol_map
+  end interface
 
   type Tchem_rules
     !private
@@ -956,6 +1039,7 @@ end do
     logical :: gpu_cb5
     character(len=20) :: chGpuCnt
     real, dimension(:,:,:), allocatable, save :: gpu_pwc
+    real, dimension(:,:,:), allocatable, save :: gpu_met   ! meteo columns of pass 1, reused in pass 2
     real :: fixed_albedo, ssa !, tcc_photo, tcc_scav
     logical, save :: if_first = .true.
     character(len=*), parameter :: sub_name = 'transform_maps'
@@ -1078,10 +1162,32 @@ end do
           gpu_cb5 = .true.
           call cb5_gpu_setup(chemRules%rulesCBM5_SOA, mapTransport%n3d * mapTransport%nx * mapTransport%ny)
           if (error) return
-          if (.not. allocated(gpu_pwc)) allocate(gpu_pwc(mapTransport%n3d, mapTransport%nx, mapTransport%ny))
+          gpu_cb5 = fu_cb5_gpu_wanted()   ! .false. if the GPU solver could not be created
+          if (gpu_cb5 .and. .not. allocated(gpu_pwc)) allocate(gpu_pwc(mapTransport%n3d, mapTransport%nx, mapTransport%ny))
+          if (gpu_cb5 .and. .not. allocated(gpu_met)) allocate(gpu_met(size(ChemStuff%arrStuff(0)%metdat,1) * &
+                       & mapTransport%n3d, mapTransport%nx, mapTransport%ny))
         endif
       endif
     endif
+    if (gpu_cb5 .and. ccol_state == 0) then   ! GPU column chemistry: decide once
+      if (allocated(ind_soot)) then
+        call ccol_setup(mapTransport, mapShortLived, chemRules, meteo_input, itransf_cbm, fixed_albedo, &
+                      & size(ChemStuff%arrStuff(0)%photorates, 1), n_soot, ind_soot, frac_soot, density, diam)
+        if (error) return
+      else
+        ccol_state = -1
+      endif
+    endif
+    if (gpu_cb5 .and. ccol_state > 0) then    ! run: everything on the GPU; check: GPU pass 1 first
+      chGpuCnt = 'chem_gpu_col'
+      call start_count(chCounterNm = chGpuCnt)
+      call ccol_begin(mapTransport, mapShortLived, mapWetDep, garbage, met_buf, disp_buf, meteo_input, &
+                    & aer_att_surf, cld_att_surf, aer_att_0, cld_att_0, pHorizInterpStruct, pVertInterpStruct, &
+                    & ifHorizInterp, ifVertInterp, ind_dz, chemRules, seconds, now)
+      call stop_count(chCounterNm = chGpuCnt)
+      if (error .or. ccol_state == 1) return
+    endif
+
     nPass = 1
     if (gpu_cb5) nPass = 2
 
@@ -1130,11 +1236,16 @@ end do
 
         i1d = (iy-1)*mapTransport%nx + ix
 
-        call fill_in_meteo_input_column(meteo_input, metdat_col, &
+        if (gpu_cb5 .and. iPass == 2) then   ! the same meteo as in pass 1
+          metdat_col(:, 1:mapTransport%n3d) = reshape(gpu_met(:, ix, iy), (/size(metdat_col,1), mapTransport%n3d/))
+        else
+          call fill_in_meteo_input_column(meteo_input, metdat_col, &
                                  & met_buf, disp_buf, &
                                  & ix, iy, mapTransport%n3d, &
                                  & pHorizInterpStruct, pVertInterpStruct, &  ! meteo to disp
                                  & ifHorizInterp, ifVertInterp)
+          if (gpu_cb5) gpu_met(:, ix, iy) = reshape(metdat_col(:, 1:mapTransport%n3d), (/size(gpu_met,1)/))
+        endif
 
         lat = fu_lat_geographical_from_grid(real(ix), real(iy), dispersion_grid)
         lon = fu_lon_geographical_from_grid(real(ix), real(iy), dispersion_grid)
@@ -1842,13 +1953,17 @@ end do
     if (gpu_cb5) call stop_count(chCounterNm = chGpuCnt)
     if (gpu_cb5 .and. iPass == 1) then   ! all cells packed: integrate them on the GPU
       if (error) return
+      if (ccol_state == 2) call ccol_check1(mapTransport, mapShortLived, aer_att_surf, cld_att_surf, &
+                                          & aer_att_0, cld_att_0)
       chGpuCnt = 'chem_gpu_solve'
       call start_count(chCounterNm = chGpuCnt)
       call cb5_gpu_run(mapTransport%n3d * mapTransport%nx * mapTransport%ny, seconds, garbage(1,:))
       call stop_count(chCounterNm = chGpuCnt)
       if (error) return
+      if (ccol_state == 2) call ccol_check_run2(mapTransport, mapShortLived, mapWetDep, garbage, seconds)
     endif
     end do  ! iPass
+    if (gpu_cb5 .and. ccol_state == 2) call ccol_check2(mapTransport, mapShortLived, mapWetDep, garbage)
 !call msg("Transform_maps done")
 
 
@@ -3509,5 +3624,842 @@ call msg('accuracy, nop',iComputationAccuracy, iStat )
     lpMass = 1.01 * total_amt_src / nLPs * min(1., (residence_time_adv/computed_period))
 
   end function fu_lagr_part_mass_for_release
+
+  !************************************************************************************
+  !
+  ! GPU column chemistry glue (silam-gpu adv/chemcol.mojo, lib_hadv.mojo ccol_*)
+  !
+  !************************************************************************************
+
+  subroutine ccol_setup(mapTransport, mapShortLived, chemRules, meteo_input, itransf_cbm, fixed_albedo, &
+                      & nPhotoArr, n_soot, ind_soot, frac_soot, density, diam)
+    ! Decides whether transform_maps runs on the GPU (ccol_state) and creates the device state.
+    implicit none
+    type(Tmass_map), intent(in) :: mapTransport, mapShortLived
+    type(Tchem_rules), intent(in) :: chemRules
+    type(Tmeteo_input), intent(in) :: meteo_input
+    integer, intent(in) :: itransf_cbm, nPhotoArr, n_soot
+    real, intent(in) :: fixed_albedo
+    integer, dimension(:), intent(in) :: ind_soot
+    real, dimension(:), intent(in) :: frac_soot, density, diam
+
+    character(len=*), parameter :: sub_name = 'ccol_setup'
+    integer, parameter :: NIPB = 150, NFP = 40
+    character(len=16) :: chEnv
+    character(len=200) :: chWhy
+    integer :: mode, nsp, nz, nmet, nsl, nvar, nph, i, k, nft, nip, nss, nacid, smode, o, ncol
+    integer(c_int32_t), dimension(:), allocatable, target :: ip
+    real(c_float), dimension(NFP), target :: fp
+    real(c_float), dimension(:), allocatable, target :: ft
+    real, dimension(:), allocatable :: lut, atmp, atmo3, sza, o3, alb, ext, scat, tab, eq, rhl, ssltD, spf, den
+    integer, dimension(:), allocatable :: slots, isslt
+    integer, dimension(6) :: dims, iid
+    integer, dimension(5) :: regs
+    integer, dimension(3) :: icb
+    integer, dimension(17) :: iis
+    integer, dimension(20) :: itr
+    real, dimension(7) :: ffs
+    real, dimension(5) :: csat, dH
+    real :: m2m, conv, wind, capes
+    logical :: ifOk, ifRh, ifDmat, ifSimple, ifVBS, ifScav
+    integer :: nRh, iO3type
+    real(c_float), pointer :: pc(:,:), pf(:,:), pm(:,:), pp(:,:), ph(:), pv(:)
+    real(c_double), pointer :: pg(:)
+    type(c_ptr) :: hs, cbh
+    integer(c_int64_t) :: r
+
+    ccol_state = -1
+    call get_environment_variable('SILAM_GPU_CHEMCOL', chEnv)
+    select case (trim(chEnv))
+      case ('1', 'run')
+        mode = 1
+      case ('check')
+        mode = 2
+      case default
+        return
+    end select
+    hs = fu_cb5_transport_handle()
+    cbh = fu_cb5_gpu_handle()
+    chWhy = ''
+    if (.not. (c_associated(hs) .and. c_associated(cbh))) chWhy = 'no shared GPU transport + CB5 solver'
+
+    if (len_trim(chWhy) == 0) then
+      call cb5_gpu_pinned(pc, pf, pm, pp, ph, pv, pg)
+      if (.not. (associated(pc) .and. associated(pp))) chWhy = 'GPU CB5 solver arrays missing'
+    endif
+    if (len_trim(chWhy) > 0) then
+      call msg_warning('GPU column chemistry not possible (' // trim(chWhy) // '): CPU passes used', sub_name)
+      return
+    endif
+    nsp = mapTransport%nSpecies
+    nz = mapTransport%n3d
+    ncol = mapTransport%nx * mapTransport%ny
+    nmet = meteo_input%nQuantities
+    nsl = mapShortLived%nSpecies
+    nvar = size(pc, 2)
+    nph = size(pp, 2)
+    if (nz > 32 .or. nsp > 128 .or. nsl > 8 .or. nph > 32) chWhy = 'too many levels / species / photo slots'
+    if (mapTransport%nSrc /= 1) chWhy = 'several sources'
+    if (nsl > 0) then
+      if (mapShortLived%nSrc /= 1) chWhy = 'several sources in the short-lived map'
+    endif
+    if (chemRules%ifOnesAdjust) chWhy = 'ones adjustment'
+    if (.not. chemRules%need_photo_lut) chWhy = 'no photolysis LUT'
+    if (chemRules%cloud_model_for_photolysis /= detailed_cloud) chWhy = 'photolysis cloud model is not DETAILED'
+    select case (chemRules%PhotoO3col)
+      case (standard_atmosphere)
+        iO3type = 0
+      case (meteo_column)
+        iO3type = 1
+      case default
+        iO3type = -1
+        chWhy = 'photolysis O3 column from the mass map'
+    end select
+    !
+    ! Transformations: DMAT (before CB5) and CB5; aerosol dynamics SIMPLE (before VBS) and VBS
+    !
+    ifDmat = .false.
+    ifSimple = .false.
+    ifVBS = .false.
+    do i = 1, chemRules%nTransformations
+      if (.not. fu_if_eulerian_present(chemRules%iWhomToApplyTransform(i))) cycle
+      select case (chemRules%iTransformTypes(i))
+        case (transformation_sulphur_dmat)
+          if (i > itransf_cbm) chWhy = 'DMAT after CB5'
+          ifDmat = .true.
+        case (transformation_cbm5_SOA, int_missing)
+        case default
+          chWhy = 'transformation ' // trim(fu_str(chemRules%iTransformTypes(i)))
+      end select
+    end do
+    do i = 1, chemRules%nAerosolDynamics
+      if (.not. fu_if_eulerian_present(chemRules%iWhomToApplyAerDyn(i))) cycle
+      select case (chemRules%iAerosolDynTypes(i))
+        case (aerosol_dynamics_simple)
+          if (ifVBS) chWhy = 'SIMPLE after VBS'
+          ifSimple = .true.
+        case (aerosol_dynamics_VBS)
+          ifVBS = .true.
+        case (int_missing)
+        case default
+          chWhy = 'aerosol dynamics ' // trim(fu_str(chemRules%iAerosolDynTypes(i)))
+      end select
+    end do
+    ifScav = chemRules%rulesDeposition%scavengingType /= scavNoScav
+    if (len_trim(chWhy) > 0) then
+      call msg_warning('GPU column chemistry not possible (' // trim(chWhy) // '): CPU passes used', sub_name)
+      return
+    endif
+
+    allocate(ip(0:NIPB + n_soot + 64 + 64 - 1))
+    ip = -1
+    fp = 0.
+    nft = 0
+    allocate(ft(1024))
+    !
+    ! Sizes and meteo rows
+    !
+    ip(0:4) = (/nsp, nz, nmet, nvar, nsl/)
+    ip(5) = qpos(temperature_flag)
+    ip(6) = qpos(relative_humidity_flag)
+    ip(7) = qpos(height_flag)
+    ip(8) = qpos(total_cloud_cover_flag)
+    ip(9) = qpos(abl_height_m_flag)
+    ip(10) = qpos(pressure_flag)
+    ip(11) = qpos(specific_humidity_flag)
+    ip(12) = qpos(cell_size_x_flag)
+    ip(13) = qpos(cell_size_y_flag)
+    ip(14) = qpos(latitude_flag)
+    ip(15) = qpos(cwcabove_3d_flag)
+    ip(16) = qpos(cloud_ice_flag)
+    ip(17) = qpos(cloud_cover_flag)
+    ip(18) = qpos(cell_size_z_flag)
+    ip(19) = qpos(air_density_flag)
+    ip(20) = qpos(disp_cell_airmass_flag)
+    ip(21) = qpos(cloud_water_flag)
+    ip(22) = qpos(meteo_total_O3column_flag)
+    ip(23) = qpos(albedo_flag)
+    ip(24) = qpos(total_precipitation_int_flag)
+    ip(25) = qpos(pwcabove_3d_flag)
+    ip(26) = qpos(u_flag)
+    ip(27) = qpos(v_flag)
+    ip(28) = qpos(cape_flag)
+    ip(29) = qpos(fraction_of_land_flag)
+    ! always needed: temperature, RH, total cloud, pressure, humidity, cell x/y, latitude, cloud ice,
+    ! cloud cover, air density and mass, cloud water
+    do k = 5, 21
+      if (any(k == (/5,6,8,10,11,12,13,14,16,17,19,20,21/)) .and. ip(k) < 0) chWhy = 'meteo row ' // trim(fu_str(k))
+    end do
+    if (ifDmat .and. (ip(7) < 0 .or. ip(9) < 0)) chWhy = 'height / ABL height for DMAT'
+    if (iO3type == 1 .and. ip(22) < 0) chWhy = 'meteo O3 column'
+    if (fixed_albedo == real_missing .and. ip(23) < 0) chWhy = 'albedo'
+    !
+    ! Photolysis
+    !
+    allocate(slots(nph))
+    call cb5_gpu_col_params(nPhotoArr, slots, icb, m2m)
+    call photo_gpu_tables(slots, dims, regs, lut, atmp, atmo3, sza, o3, alb)
+    ip(30) = nph
+    ip(31:36) = dims(1:6)
+    ip(37:41) = regs(1:5) - 1
+    ip(42) = iO3type
+    ip(43) = merge(1, 0, chemRules%ifPhotoAOD)
+    do i = 1, nph
+      if (slots(i) == pd_no2) ip(96) = i - 1
+      if (slots(i) == pd_open) ip(97) = i - 1
+    end do
+    if (ip(97) >= 0 .and. ip(96) < 0) chWhy = 'NO2 photolysis slot'
+    call addt(lut, ip(110))
+    call addt(atmp, ip(111))
+    call addt(atmo3, ip(112))
+    call addt(sza, ip(113))
+    call addt(o3, ip(114))
+    call addt(alb, ip(115))
+    if (chemRules%ifPhotoAOD) then
+      call photoatt_gpu_tables(nsp, ext, scat, nRh, ifRh, ifOk)
+      if (.not. (ifOk .and. ifRh .and. ip(6) >= 0)) chWhy = 'photolysis AOD tables'
+      ip(44) = nRh
+      call addt(ext, ip(116))
+      call addt(scat, ip(117))
+    endif
+    ! detailed cloud: soot and aerosol number
+    ip(45) = n_soot
+    call addt(frac_soot(1:max(n_soot,1)), ip(118))
+    allocate(den(nsp))
+    do i = 1, nsp
+      if (diam(i) > 0) then
+        den(i) = density(i)*1.33*3.14*(0.5*diam(i))**3
+      else
+        den(i) = 0.
+      endif
+    end do
+    call addt(den, ip(119))
+    o = NIPB
+    ip(140) = o
+    do i = 1, n_soot
+      ip(o) = ind_soot(i) - 1
+      o = o + 1
+    end do
+    ip(98) = merge(0, 1, fixed_albedo == real_missing)
+    fp(6) = merge(0., fixed_albedo, fixed_albedo == real_missing)
+    !
+    ! DMAT
+    !
+    ip(99) = merge(1, 0, ifDmat)
+    if (ifDmat) then
+      call dmat_gpu_params(chemRules%rulesSulphurDMAT, ifOk, iid, tab, conv)
+      if (.not. ifOk) chWhy = 'DMAT options (only mass-map OH, simple solubility)'
+      ip(46:49) = z0(iid(1:4))
+      ip(50:51) = iid(5:6)
+      call addt(tab, ip(120))
+      fp(7) = conv
+    endif
+    !
+    ! CB5
+    !
+    ip(52) = icb(2) - 1     ! XO2
+    ip(53) = icb(1) - 1     ! NO
+    ip(54) = icb(3) - 1     ! HO2
+    fp(1) = m2m
+    !
+    ! SIMPLE
+    !
+    ip(55:69) = 0
+    nss = 0
+    if (ifSimple) then
+      call ads_gpu_params(chemRules%rulesAerDynSimple, ifOk, iis, ffs, eq, rhl, ssltD, isslt)
+      if (.not. ifOk) chWhy = 'SIMPLE options (OH aging, tau > 0, sea salt parameters)'
+      ip(55) = iis(1)
+      ip(56:59) = z0(iis(2:5))
+      ip(60) = iis(6)
+      ip(61:63) = z0(iis(7:9))
+      ip(64) = iis(10)
+      ip(65:66) = z0(iis(11:12))
+      ip(67) = iis(13)
+      ip(68) = z0s(iis(14))
+      nss = iis(15)
+      ip(69) = nss
+      ip(100:101) = iis(16:17)
+      fp(9:15) = ffs(1:7)       ! stick, alpha, beta, DRH, density, M(HNO3), eq Tmin
+      call addt(eq, ip(122))
+      call addt(rhl, ip(123))
+      call addt(ssltD, ip(121))
+      ip(141) = o
+      do i = 1, nss
+        ip(o) = isslt(i) - 1
+        o = o + 1
+      end do
+    endif
+    !
+    ! VBS
+    !
+    ip(70) = merge(1, 0, ifVBS)
+    if (ifVBS) then
+      call vbs_gpu_params(chemRules%rulesAerDynVBS, itr, csat, dH)
+      ip(71:90) = z0(itr)
+      fp(21:25) = csat
+      fp(26:30) = dH
+    endif
+    !
+    ! Mass check thresholds
+    !
+    call addt(chemRules%low_cnc_trsh(1:nsp), ip(124))
+    call addt(chemRules%low_mass_trsh(1:nsp), ip(125))
+    !
+    ! Scavenging
+    !
+    ip(95) = merge(1, 0, ifScav)
+    nacid = 0
+    if (ifScav) then
+      call scav_gpu_params(chemRules%rulesDeposition, mapTransport%species, nsp, ifOk, smode, wind, capes, spf)
+      if (.not. ifOk) chWhy = 'scavenging type / max rate dependence (only 2018)'
+      if (any(ip((/8, 10, 15, 18, 24, 25/)) < 0)) chWhy = 'meteo for scavenging'
+      if ((smode == 0 .or. smode == 2) .and. any(ip(26:27) < 0)) chWhy = 'wind for scavenging'
+      if ((smode == 1 .or. smode == 2) .and. any(ip((/9, 28/)) < 0)) chWhy = 'CAPE / ABL for scavenging'
+      if (smode == 2 .and. ip(29) < 0) chWhy = 'land fraction for scavenging'
+      ip(94) = smode
+      fp(16) = wind
+      fp(17) = capes
+      call addt(spf, ip(126))
+      ip(91) = z0s(indSO2)
+      ip(92) = z0s(indNH3)
+      nacid = nStrongAcidSpecies
+      if (nacid > 64) chWhy = 'too many strong acids'
+      ip(93) = nacid
+      ip(142) = o
+      do i = 1, min(nacid, 64)
+        ip(o) = indStrongAcidSpecies(i) - 1
+        o = o + 1
+      end do
+    endif
+    nip = o
+    !
+    ! Constants
+    !
+    fp(2) = std_pressure_sl
+    fp(3) = gas_constant_uni
+    fp(4) = molecular_weight_air
+    fp(5) = molecular_weight_water
+    fp(8) = pi
+    fp(18) = gas_constant_dryair
+    fp(19) = freezing_point_of_water
+    fp(20) = boltzmann_const
+    fp(31) = zero_celcius
+
+    if (len_trim(chWhy) > 0) then
+      call msg_warning('GPU column chemistry not possible (' // trim(chWhy) // '): CPU passes used', sub_name)
+      return
+    endif
+
+    r = c_ccol_create(hs, cbh, int(ncol, c_int64_t), int(nz, c_int32_t), int(nsp, c_int32_t), &
+                    & int(nmet, c_int32_t), int(nsl, c_int32_t), int(nip, c_int32_t), c_loc(ip(0)), &
+                    & int(NFP, c_int32_t), c_loc(fp(1)), int(nft, c_int64_t), c_loc(ft(1)))
+    if (r == 0) then
+      call msg_warning('ccol_create failed: CPU passes used', sub_name)
+      return
+    endif
+    ccol_cs = transfer(r, ccol_cs)
+    ccol_nsp = nsp
+    ccol_nz = nz
+    ccol_ncol = ncol
+    ccol_nmet = nmet
+    ccol_nsl = nsl
+    ccol_nvar = nvar
+    ccol_nph = nph
+    ccol_m2m = m2m
+    call c_f_pointer(c_ccol_host_ptr(ccol_cs, 0_c_int32_t), ccol_met, (/nmet, nz, ncol/))
+    call c_f_pointer(c_ccol_host_ptr(ccol_cs, 1_c_int32_t), ccol_colf, (/3, ncol/))
+    call c_f_pointer(c_ccol_host_ptr(ccol_cs, 2_c_int32_t), ccol_vol, (/nz, ncol/))
+    call c_f_pointer(c_ccol_host_ptr(ccol_cs, 3_c_int32_t), ccol_cv, (/ncol/))
+    call c_f_pointer(c_ccol_host_ptr(ccol_cs, 4_c_int32_t), ccol_att, (/4, ncol/))
+    call c_f_pointer(c_ccol_host_ptr(ccol_cs, 5_c_int32_t), ccol_wd, (/nsp, ncol/))
+    call c_f_pointer(c_ccol_host_ptr(ccol_cs, 6_c_int32_t), ccol_gsum, (/2*nsp/))
+    call c_f_pointer(c_ccol_host_ptr(ccol_cs, 7_c_int32_t), ccol_err, (/8/))
+    call c_f_pointer(c_ccol_host_ptr(ccol_cs, 8_c_int32_t), ccol_hst, (/nz, ncol/))
+    ccol_state = mode
+    ccol_dev_init = .false.
+    call msg('GPU column chemistry ' // trim(chEnv) // ': nip, nft', nip, nft)
+
+  contains
+
+    integer function qpos(flag)
+      integer, intent(in) :: flag
+      integer :: j
+      qpos = -1
+      do j = 1, meteo_input%nQuantities
+        if (meteo_input%quantity(j) == flag) then
+          if (qpos >= 0) then
+            call msg_warning('Meteo quantity twice in the input, the first used: ' // &
+                           & trim(fu_quantity_short_string(flag)), sub_name)
+          else
+            qpos = j - 1
+          endif
+        endif
+      end do
+    end function qpos
+
+    elemental integer function z0(i)
+      integer, intent(in) :: i
+      if (i > 0) then
+        z0 = i - 1
+      else
+        z0 = -1
+      endif
+    end function z0
+
+    integer function z0s(i)
+      integer, intent(in) :: i
+      z0s = z0(i)
+    end function z0s
+
+    subroutine addt(x, off)
+      real, dimension(:), intent(in) :: x
+      integer(c_int32_t), intent(out) :: off
+      real(c_float), dimension(:), allocatable :: t
+      if (nft + size(x) > size(ft)) then
+        allocate(t(max(2*size(ft), nft + size(x))))
+        t(1:nft) = ft(1:nft)
+        call move_alloc(t, ft)
+      endif
+      off = nft
+      ft(nft+1:nft+size(x)) = x
+      nft = nft + size(x)
+    end subroutine addt
+
+  end subroutine ccol_setup
+
+
+  !************************************************************************************
+
+  subroutine ccol_pack(mapTransport, meteo_input, met_buf, disp_buf, pHorizInterpStruct, pVertInterpStruct, &
+                     & ifHorizInterp, ifVertInterp, ind_dz, now)
+    ! Meteo columns, column values and cell volumes of this step into the pinned arrays
+    implicit none
+    type(Tmass_map), intent(in) :: mapTransport
+    type(Tmeteo_input), intent(in) :: meteo_input
+    type(Tfield_buffer), pointer :: met_buf, disp_buf
+    type(THorizInterpStruct), intent(in) :: pHorizInterpStruct
+    type(TVertInterpStruct), intent(in) :: pVertInterpStruct
+    logical, intent(in) :: ifHorizInterp, ifVertInterp
+    integer, intent(in) :: ind_dz
+    type(silja_time), intent(in) :: now
+    integer :: ix, iy, i1d, i3d, nx
+    real :: lat, lon, dz
+    real, dimension(:), pointer :: cell_size_x, cell_size_y, dz_past, dz_future
+
+    cell_size_x => fu_grid_data(dispersion_cell_x_size_fld)
+    cell_size_y => fu_grid_data(dispersion_cell_y_size_fld)
+    nx = mapTransport%nx
+    !$OMP PARALLEL DO collapse(2) schedule(guided) DEFAULT(SHARED) PRIVATE(ix, iy, i1d, i3d, lat, lon, dz, &
+    !$OMP & dz_past, dz_future)
+    do iy = 1, mapTransport%ny
+      do ix = 1, nx
+        if (error) cycle
+        i1d = (iy-1)*nx + ix
+        call fill_in_meteo_input_column(meteo_input, ccol_met(:,:,i1d), met_buf, disp_buf, &
+                                      & ix, iy, mapTransport%n3d, pHorizInterpStruct, pVertInterpStruct, &
+                                      & ifHorizInterp, ifVertInterp)
+        lat = fu_lat_geographical_from_grid(real(ix), real(iy), dispersion_grid)
+        lon = fu_lon_geographical_from_grid(real(ix), real(iy), dispersion_grid)
+        ccol_colf(1, i1d) = lat
+        ccol_colf(2, i1d) = fu_solar_zenith_angle_cos(lon, lat, now)
+        ccol_colf(3, i1d) = cell_size_x(i1d)*cell_size_y(i1d)
+        do i3d = 1, mapTransport%n3d
+          dz_past => disp_buf%p4d(ind_dz)%past%p2d(i3d)%ptr
+          dz_future => disp_buf%p4d(ind_dz)%future%p2d(i3d)%ptr
+          dz = met_buf%weight_past*dz_past(i1d) + (1.0-met_buf%weight_past)*dz_future(i1d)
+          ccol_vol(i3d, i1d) = dz * cell_size_x(i1d) * cell_size_y(i1d)
+        end do
+        ccol_cv(i1d) = merge(1_c_int32_t, 0_c_int32_t, mapTransport%ifColumnValid(1,ix,iy))
+      end do
+    end do
+    !$OMP END PARALLEL DO
+  end subroutine ccol_pack
+
+
+  !************************************************************************************
+
+  subroutine ccol_begin(mapTransport, mapShortLived, mapWetDep, garbage, &
+                      & met_buf, disp_buf, meteo_input, aer_att_surf, cld_att_surf, aer_att_0, cld_att_0, &
+                      & pHorizInterpStruct, pVertInterpStruct, ifHorizInterp, ifVertInterp, ind_dz, &
+                      & chemRules, seconds, now)
+    ! Run mode: the whole transform_maps on the GPU. Check mode: GPU pass 1 and its results kept.
+    implicit none
+    type(Tmass_map), intent(inout), target :: mapTransport, mapShortLived, mapWetDep
+    real, dimension(:,:), intent(inout) :: garbage
+    type(Tfield_buffer), pointer :: met_buf, disp_buf
+    type(Tmeteo_input), intent(in) :: meteo_input
+    real, dimension(:,:), intent(inout), target :: aer_att_surf, cld_att_surf, aer_att_0, cld_att_0
+    type(THorizInterpStruct), intent(in) :: pHorizInterpStruct
+    type(TVertInterpStruct), intent(in) :: pVertInterpStruct
+    logical, intent(in) :: ifHorizInterp, ifVertInterp
+    integer, intent(in) :: ind_dz
+    type(Tchem_rules), intent(in) :: chemRules
+    real, intent(in) :: seconds
+    type(silja_time), intent(in) :: now
+    character(len=*), parameter :: sub_name = 'ccol_begin'
+    type(c_ptr) :: hs, cbh
+    integer(c_int32_t) :: ires, imode
+    integer :: nc, ncol, nx, ny, ix, iy, i1d, nsp
+    real(c_float), dimension(:), allocatable, target :: tmp
+
+    hs = fu_cb5_transport_handle()
+    cbh = fu_cb5_gpu_handle()
+    nsp = ccol_nsp
+    ncol = ccol_ncol
+    nc = ccol_nz * ncol
+    nx = mapTransport%nx
+    ny = mapTransport%ny
+
+    call ccol_pack(mapTransport, meteo_input, met_buf, disp_buf, pHorizInterpStruct, pVertInterpStruct, &
+                 & ifHorizInterp, ifVertInterp, ind_dz, now)
+    if (error) return
+    ires = c_ccol_put(hs, ccol_cs, 0_c_int32_t)
+    if (ccol_state == 2 .or. .not. ccol_dev_init) then   ! h_start and the attenuations from the host
+      ccol_hst(1:ccol_nz, 1:ncol) = reshape(cb4_h_start_array, (/ccol_nz, ncol/))
+      ccol_att(1, :) = reshape(aer_att_surf(1:nx,1:ny), (/ncol/))
+      ccol_att(2, :) = reshape(cld_att_surf(1:nx,1:ny), (/ncol/))
+      ccol_att(3, :) = reshape(cld_att_0(1:nx,1:ny), (/ncol/))     ! get_photorates_column gets them swapped
+      ccol_att(4, :) = reshape(aer_att_0(1:nx,1:ny), (/ncol/))
+      ires = ires + c_ccol_put(hs, ccol_cs, 1_c_int32_t) + c_ccol_put(hs, ccol_cs, 2_c_int32_t)
+      ccol_dev_init = .true.
+    endif
+    if (.not. gpu_maps_dev) ires = ires + c_ccol_map(hs, c_loc(mapTransport%arM(1,1,1,1,1)), 1_c_int32_t)
+    if (ires /= 0) then
+      call set_error('GPU column chemistry: upload failed', sub_name)
+      return
+    endif
+    imode = merge(0_c_int32_t, 1_c_int32_t, ccol_state == 1)
+    ires = c_ccol_run(hs, ccol_cs, cbh, imode, real(seconds, c_float), &
+                    & real(fu_cb5_ch4_base(chemRules%rulesCBM5_SOA, now), c_float), &
+                    & real(fu_photo_toa_scaling(now), c_float), int(fu_photo_season0(now), c_int32_t))
+    if (ires /= 0) then
+      call set_error('GPU column chemistry: ccol_run failed', sub_name)
+      return
+    endif
+
+    if (ccol_state == 1) then
+      !
+      ! Results: masses, attenuations, wet deposition, garbage, error counters
+      !
+      ires = 0
+      if (.not. gpu_maps_dev) ires = c_ccol_map(hs, c_loc(mapTransport%arM(1,1,1,1,1)), 0_c_int32_t)
+      if (ccol_nsl > 0) ires = ires + c_ccol_sl(hs, ccol_cs, c_loc(mapShortLived%arM(1,1,1,1,1)), 0_c_int32_t)
+      if (ires /= 0) then
+        call set_error('GPU column chemistry: download failed', sub_name)
+        return
+      endif
+      call ccol_apply(mapWetDep, garbage, aer_att_surf, cld_att_surf, aer_att_0, cld_att_0, nx, ny)
+    else
+      !
+      ! Check mode: keep the GPU pass 1 (the host maps stay untouched for the CPU passes)
+      !
+      if (.not. allocated(ccg_conc)) then
+        allocate(ccg_conc(nc, ccol_nvar), ccg_fix(nc, 5), ccg_met(nc, 5), ccg_photo(nc, ccol_nph), &
+               & ccg_hst(nc), ccg_vol(nc), ccg_map(nsp*nc), ccg_sl(max(ccol_nsl,1)*nc), ccg_att(4, ncol), &
+               & ccg_wd0(nsp, ncol), ccg_garb0(nsp))
+      endif
+      allocate(tmp(nc * max(ccol_nvar, ccol_nph, 5)))
+      ires = c_ccol_get_dev(hs, ccol_cs, cbh, 0_c_int32_t, c_loc(tmp(1)))
+      ccg_conc = reshape(tmp(1:nc*ccol_nvar), (/nc, ccol_nvar/))
+      ires = ires + c_ccol_get_dev(hs, ccol_cs, cbh, 1_c_int32_t, c_loc(tmp(1)))
+      ccg_fix = reshape(tmp(1:nc*5), (/nc, 5/))
+      ires = ires + c_ccol_get_dev(hs, ccol_cs, cbh, 2_c_int32_t, c_loc(tmp(1)))
+      ccg_met = reshape(tmp(1:nc*5), (/nc, 5/))
+      ires = ires + c_ccol_get_dev(hs, ccol_cs, cbh, 3_c_int32_t, c_loc(tmp(1)))
+      ccg_photo = reshape(tmp(1:nc*ccol_nph), (/nc, ccol_nph/))
+      ires = ires + c_ccol_get_dev(hs, ccol_cs, cbh, 4_c_int32_t, c_loc(tmp(1)))
+      ccg_hst = tmp(1:nc)
+      ires = ires + c_ccol_get_dev(hs, ccol_cs, cbh, 5_c_int32_t, c_loc(tmp(1)))
+      ccg_vol = tmp(1:nc)
+      deallocate(tmp)
+      allocate(tmp(nsp*nc))
+      ires = ires + c_ccol_get_dev(hs, ccol_cs, cbh, 6_c_int32_t, c_loc(tmp(1)))
+      ccg_map = tmp
+      deallocate(tmp)
+      if (ccol_nsl > 0) then
+        allocate(tmp(ccol_nsl*nc))
+        ires = ires + c_ccol_sl(hs, ccol_cs, c_loc(tmp(1)), 0_c_int32_t)
+        ccg_sl(1:ccol_nsl*nc) = tmp
+        deallocate(tmp)
+      endif
+      ccg_att(:,:) = ccol_att(:,:)
+      if (ires /= 0) call set_error('GPU column chemistry: check copies failed', sub_name)
+      call ccol_errors(.false.)
+    endif
+  end subroutine ccol_begin
+
+
+  !************************************************************************************
+
+  subroutine ccol_apply(mapWetDep, garbage, aer_att_surf, cld_att_surf, aer_att_0, cld_att_0, nx, ny)
+    implicit none
+    type(Tmass_map), intent(inout) :: mapWetDep
+    real, dimension(:,:), intent(inout) :: garbage
+    real, dimension(:,:), intent(inout) :: aer_att_surf, cld_att_surf, aer_att_0, cld_att_0
+    integer, intent(in) :: nx, ny
+    integer :: ix, iy, i1d, nsp
+    nsp = ccol_nsp
+    !$OMP PARALLEL DO collapse(2) DEFAULT(SHARED) PRIVATE(ix, iy, i1d)
+    do iy = 1, ny
+      do ix = 1, nx
+        i1d = (iy-1)*nx + ix
+        aer_att_surf(ix,iy) = ccol_att(1,i1d)
+        cld_att_surf(ix,iy) = ccol_att(2,i1d)
+        cld_att_0(ix,iy) = ccol_att(3,i1d)
+        aer_att_0(ix,iy) = ccol_att(4,i1d)
+        mapWetDep%arM(1:nsp,1,1,ix,iy) = mapWetDep%arM(1:nsp,1,1,ix,iy) + ccol_wd(1:nsp,i1d)
+      end do
+    end do
+    !$OMP END PARALLEL DO
+    garbage(1,1:ccol_nvar) = garbage(1,1:ccol_nvar) + real(ccol_gsum(1:ccol_nvar) / ccol_m2m)
+    garbage(1,1:nsp) = garbage(1,1:nsp) + real(ccol_gsum(nsp+1:2*nsp))
+    call ccol_errors(.true.)
+  end subroutine ccol_apply
+
+
+  !************************************************************************************
+
+  subroutine ccol_errors(ifPass2)
+    ! The error counters of the GPU passes (pass 2 counters only when it ran)
+    implicit none
+    logical, intent(in) :: ifPass2
+    character(len=*), parameter :: sub_name = 'ccol_errors'
+    integer :: nErr
+    if (ccol_err(7) > 0) call msg('GPU chemistry: cells with negative concentrations after CB5:', &
+                                & int(ccol_err(7)))
+    nErr = ccol_err(1) + ccol_err(2)
+    if (ifPass2) nErr = nErr + ccol_err(3) + ccol_err(4) + ccol_err(5) + ccol_err(6)
+    if (nErr > 0) then
+      call msg('GPU chemistry errors: LUT rates, DMAT, NH4NO3, negative mass, CB5 solver, scavenging', &
+             & int(ccol_err(1:6)))
+      call set_error('Trouble in the GPU column chemistry', sub_name)
+    endif
+  end subroutine ccol_errors
+
+
+  !************************************************************************************
+
+  subroutine ccol_check1(mapTransport, mapShortLived, aer_att_surf, cld_att_surf, aer_att_0, cld_att_0)
+    ! Check mode, after the CPU pass 1: compare with the GPU pass 1
+    implicit none
+    type(Tmass_map), intent(in) :: mapTransport, mapShortLived
+    real, dimension(:,:), intent(in) :: aer_att_surf, cld_att_surf, aer_att_0, cld_att_0
+    real(c_float), pointer :: pc(:,:), pf(:,:), pm(:,:), pp(:,:), ph(:), pv(:)
+    real(c_double), pointer :: pg(:)
+    integer :: nc, ncol, nx, ny
+    nc = ccol_nz * ccol_ncol
+    ncol = ccol_ncol
+    nx = mapTransport%nx
+    ny = mapTransport%ny
+    call cb5_gpu_pinned(pc, pf, pm, pp, ph, pv, pg)
+    call ccol_cmp('p1 conc', ccg_conc, pc(1:nc,1:ccol_nvar), ccol_nvar, nc, .false.)
+    call ccol_cmp('p1 fix', ccg_fix, pf(1:nc,1:5), 5, nc, .false.)
+    call ccol_cmp('p1 met', ccg_met, pm(1:nc,1:5), 5, nc, .false.)
+    call ccol_cmp('p1 photo', ccg_photo, pp(1:nc,1:ccol_nph), ccol_nph, nc, .false.)
+    call ccol_cmp('p1 h_start', ccg_hst, ph(1:nc), 1, nc, .false.)
+    call ccol_cmp('p1 volume', ccg_vol, pv(1:nc), 1, nc, .false.)
+    call ccol_cmp('p1 map', ccg_map, mapTransport%arM(1:ccol_nsp,1:1,1:ccol_nz,1:nx,1:ny), ccol_nsp, nc, .true.)
+    if (ccol_nsl > 0) call ccol_cmp('p1 SL map', ccg_sl, &
+                                  & mapShortLived%arM(1:ccol_nsl,1:1,1:ccol_nz,1:nx,1:ny), ccol_nsl, nc, .true.)
+    call ccol_cmp('aer_att_surf', ccg_att(1,:), aer_att_surf(1:nx,1:ny), 1, ncol, .false.)
+    call ccol_cmp('cld_att_surf', ccg_att(2,:), cld_att_surf(1:nx,1:ny), 1, ncol, .false.)
+    call ccol_cmp('cld_att_0', ccg_att(3,:), cld_att_0(1:nx,1:ny), 1, ncol, .false.)
+    call ccol_cmp('aer_att_0', ccg_att(4,:), aer_att_0(1:nx,1:ny), 1, ncol, .false.)
+  end subroutine ccol_check1
+
+
+  !************************************************************************************
+
+  subroutine ccol_check_run2(mapTransport, mapShortLived, mapWetDep, garbage, seconds)
+    ! Check mode, after the solver and before the CPU pass 2: GPU pass 2 from the same state
+    implicit none
+    type(Tmass_map), intent(inout), target :: mapTransport, mapShortLived, mapWetDep
+    real, dimension(:,:), intent(in) :: garbage
+    real, intent(in) :: seconds
+    type(c_ptr) :: hs, cbh
+    integer(c_int32_t) :: ires
+    hs = fu_cb5_transport_handle()
+    cbh = fu_cb5_gpu_handle()
+    ires = c_ccol_map(hs, c_loc(mapTransport%arM(1,1,1,1,1)), 1_c_int32_t)
+    if (ccol_nsl > 0) ires = ires + c_ccol_sl(hs, ccol_cs, c_loc(mapShortLived%arM(1,1,1,1,1)), 1_c_int32_t)
+    ccg_wd0 = reshape(mapWetDep%arM(1:ccol_nsp,1,1,1:mapTransport%nx,1:mapTransport%ny), (/ccol_nsp, ccol_ncol/))
+    ccg_garb0 = garbage(1,1:ccol_nsp)
+    ires = ires + c_ccol_run(hs, ccol_cs, cbh, 2_c_int32_t, real(seconds, c_float), 0., 0., 0_c_int32_t)
+    if (ires /= 0) call set_error('GPU column chemistry: check pass 2 failed', 'ccol_check_run2')
+  end subroutine ccol_check_run2
+
+
+  !************************************************************************************
+
+  subroutine ccol_check2(mapTransport, mapShortLived, mapWetDep, garbage)
+    ! Check mode, after the CPU pass 2
+    implicit none
+    type(Tmass_map), intent(in) :: mapTransport, mapShortLived, mapWetDep
+    real, dimension(:,:), intent(in) :: garbage
+    type(c_ptr) :: hs
+    integer(c_int32_t) :: ires
+    integer :: nc, nx, ny
+    real(c_float), dimension(:), allocatable, target :: tmp
+    character(len=400) :: chTmp
+    hs = fu_cb5_transport_handle()
+    nc = ccol_nz * ccol_ncol
+    nx = mapTransport%nx
+    ny = mapTransport%ny
+    allocate(tmp(ccol_nsp*nc))
+    ires = c_ccol_map(hs, c_loc(tmp(1)), 0_c_int32_t)
+    call ccol_cmp('p2 map', tmp, mapTransport%arM(1:ccol_nsp,1:1,1:ccol_nz,1:nx,1:ny), ccol_nsp, nc, .true.)
+    deallocate(tmp)
+    if (ccol_nsl > 0) then
+      allocate(tmp(ccol_nsl*nc))
+      ires = ires + c_ccol_sl(hs, ccol_cs, c_loc(tmp(1)), 0_c_int32_t)
+      call ccol_cmp('p2 SL map', tmp, mapShortLived%arM(1:ccol_nsl,1:1,1:ccol_nz,1:nx,1:ny), ccol_nsl, nc, .true.)
+      deallocate(tmp)
+    endif
+    call ccol_cmp('p2 wet dep', ccol_wd, &
+                & reshape(mapWetDep%arM(1:ccol_nsp,1,1,1:nx,1:ny), (/ccol_nsp, ccol_ncol/)) - ccg_wd0, &
+                & ccol_nsp, ccol_ncol, .true.)
+    write(chTmp, '(A,2ES14.6)') 'GPU chemcol check p2 garbage sum: GPU, CPU ', &
+                                & sum(ccol_gsum(ccol_nsp+1:2*ccol_nsp)), sum(garbage(1,1:ccol_nsp) - ccg_garb0)
+    call msg(chTmp)
+    call ccol_errors(.true.)
+  end subroutine ccol_check2
+
+
+  !************************************************************************************
+
+  subroutine ccol_cmp(name, a, b, nk, nc, kfirst)
+    ! Prints how far a (GPU) is from b (CPU): per variable k, differences relative to max |b(k,:)|
+    implicit none
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: nk, nc
+    real, dimension(*), intent(in) :: a, b
+    logical, intent(in) :: kfirst                  ! (nk, nc) if true, else (nc, nk)
+    integer :: k, i, j, kw, iw, nbad, nbadel
+    real :: mx, d, worst
+    character(len=400) :: chTmp
+    worst = 0.
+    kw = 0
+    iw = 0
+    nbad = 0
+    nbadel = 0
+    do k = 1, nk
+      mx = 0.
+      do i = 1, nc
+        if (kfirst) then
+          j = k + nk*(i-1)
+        else
+          j = i + nc*(k-1)
+        endif
+        mx = max(mx, abs(b(j)))
+      end do
+      if (mx == 0.) mx = tiny(mx)
+      do i = 1, nc
+        if (kfirst) then
+          j = k + nk*(i-1)
+        else
+          j = i + nc*(k-1)
+        endif
+        d = abs(a(j) - b(j))
+        if (.not. (d <= 1e-4 * mx)) nbad = nbad + 1
+        if (.not. (d <= 1e-3 * abs(b(j)) + 1e-6 * mx)) nbadel = nbadel + 1
+        if (.not. (d / mx <= worst)) then
+          worst = d / mx
+          kw = k
+          iw = i
+        endif
+      end do
+    end do
+    if (kw > 0) then
+      if (kfirst) then
+        j = kw + nk*(iw-1)
+      else
+        j = iw + nc*(kw-1)
+      endif
+      write(chTmp, '(A,A,A,ES10.3,A,2I9,A,I3,A,I8,A,2ES14.6)') 'GPU chemcol check ', name, ': max rel ', worst, &
+           & ' n>1e-4 max, n>1e-3 elem', nbad, nbadel, ' k', kw, ' i', iw, ' gpu,cpu', a(j), b(j)
+    else
+      write(chTmp, '(A,A,A)') 'GPU chemcol check ', name, ': identical'
+    endif
+    call msg(chTmp)
+  end subroutine ccol_cmp
+
+
+
+  !************************************************************************************
+
+  logical function fu_ccol_resident()
+    ! transform_maps works on the device maps (run mode of the GPU column chemistry)
+    implicit none
+    fu_ccol_resident = ccol_state == 1
+  end function fu_ccol_resident
+
+
+  !************************************************************************************
+
+  subroutine ccol_optical_column_depth(mapConc, mapOCD, chemRunSetup, rulesOptDns, ifCpuDone, ifDone)
+    ! make_optical_column_depth_map on the GPU from the device mass map and the meteo of this step's
+    ! column chemistry. Run mode, before the CPU (ifCpuDone false): fills mapOCD, ifDone. Check mode,
+    ! after the CPU (ifCpuDone true): uploads the host masses, compares with mapOCD.
+    implicit none
+    type(Tmass_map), intent(inout), target :: mapConc, mapOCD
+    type(TChemicalRunSetup), intent(in) :: chemRunSetup
+    type(Toptical_density_rules), intent(in) :: rulesOptDns
+    logical, intent(in) :: ifCpuDone
+    logical, intent(out) :: ifDone
+    character(len=*), parameter :: sub_name = 'ccol_optical_column_depth'
+    integer, dimension(:), allocatable :: psp, popt, emode
+    real, dimension(:), allocatable :: ext
+    integer(c_int32_t), dimension(:), allocatable, target :: ipsp, ipopt, iemode
+    real(c_float), dimension(:), allocatable, target :: fext, tmp
+    integer :: ncoef, nopt
+    integer(c_int32_t) :: ires
+    logical :: ifOk
+    type(c_ptr) :: hs
+
+    ifDone = .false.
+    if (ccol_state <= 0) return
+    if (ifCpuDone .neqv. (ccol_state == 2)) return
+    hs = fu_cb5_transport_handle()
+    nopt = mapOCD%nSpecies
+    if (ccol_ocd_state == 0) then
+      ccol_ocd_state = -1
+      if (mapOCD%nSrc /= 1 .or. mapOCD%n3d /= 1 .or. mapConc%nSrc /= 1) return
+      call ocd_gpu_params(chemRunSetup, rulesOptDns, mapConc%nSpecies, nopt, psp, popt, ext, emode, ncoef, ifOk)
+      if (.not. ifOk) then
+        call msg_warning('GPU optical column depth not possible: CPU used', sub_name)
+        return
+      endif
+      allocate(ipsp(size(psp)), ipopt(size(popt)), iemode(size(emode)), fext(size(ext)))
+      ipsp = psp - 1
+      ipopt = popt - 1
+      iemode = emode
+      fext = ext
+      ires = c_ccol_ocd_setup(hs, ccol_cs, int(nopt, c_int32_t), &
+                            & int(sum(chemRunSetup%refsTransp2opt(1:mapConc%nSpecies)%nRefSpecies), c_int32_t), &
+                            & c_loc(ipsp(1)), c_loc(ipopt(1)), int(ncoef, c_int32_t), c_loc(fext(1)), &
+                            & c_loc(iemode(1)))
+      if (ires /= 0) return
+      ccol_ocd_state = 1
+      call msg('GPU optical column depth, optical species:', nopt)
+    endif
+    if (ccol_ocd_state /= 1) return
+    if (ccol_state == 1) then
+      if (.not. gpu_maps_dev) ires = c_ccol_map(hs, c_loc(mapConc%arM(1,1,1,1,1)), 1_c_int32_t)
+      ires = c_ccol_ocd(hs, ccol_cs, c_loc(mapOCD%arM(1,1,1,1,1)))
+      if (ires /= 0) then
+        call set_error('ccol_ocd failed', sub_name)
+        return
+      endif
+      ifDone = .true.
+    else
+      allocate(tmp(nopt * ccol_ncol))
+      ires = c_ccol_map(hs, c_loc(mapConc%arM(1,1,1,1,1)), 1_c_int32_t)
+      ires = ires + c_ccol_ocd(hs, ccol_cs, c_loc(tmp(1)))
+      call ccol_cmp('optical column depth', tmp, mapOCD%arM(1:nopt,1:1,1:1,1:mapOCD%nx,1:mapOCD%ny), &
+                  & nopt, ccol_ncol, .true.)
+      if (ires /= 0) call set_error('ccol_ocd failed', sub_name)
+    endif
+  end subroutine ccol_optical_column_depth
 
 end module chemistry_manager

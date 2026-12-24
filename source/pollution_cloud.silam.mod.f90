@@ -22,6 +22,9 @@ MODULE pollution_cloud
   use source_apportionment
   use optical_density
   use source_terms_general
+  use advection_eulerian_v5, only: fu_gpu_adv_handle, gpu_adv_put_maps_now, gpu_adv_sync_maps, gpu_adv_get_lowest
+  use chem_dep_cbm5_SOA, only : gpu_maps_dev
+  use, intrinsic :: iso_c_binding, only: c_ptr, c_associated
   use depositions
   !$ use OMP_LIB
   
@@ -32,6 +35,7 @@ MODULE pollution_cloud
   ! Public functions
   PUBLIC init_pollution_cloud
   public add_cloud_driver_input_needs
+  public gpu_cloud_maps_to_host   ! device-resident transport maps -> host (all, or the lowest level)
   public init_cloud_internalFields
   public reset_cloud_data_structures
   public set_meteo2disp_interp
@@ -279,6 +283,12 @@ MODULE pollution_cloud
   public Tdynamics_rules
 
   logical, private :: force_3sources = .false.
+
+  ! GPU emission (SILAM_GPU_EMIS=1): 0 not tried yet, 1 ready, -1 off
+  integer, private, save :: gpu_emis_state = 0
+  logical, private, save :: gpu_emis_allowed = .true.  ! false while the emission map itself is wanted
+  logical, private, save :: gpu_emis_prev = .false.    ! the previous injection went to the device
+  public set_gpu_emis_allowed
 
   !
   ! Species type selector - for generic calls
@@ -1162,6 +1172,7 @@ CONTAINS
 !call check_mass_centres(cld, 'before_set_dynamic_emission')
 
     if(defined(cld%emission_processor))then
+      if (gpu_maps_dev) call gpu_adv_sync_maps(cld%mapConc, cld%mapPx_conc, cld%mapPy_conc, cld%mapPz_conc)
       call set_dynamic_emission_da()
     else
       select case(dynRules%simulation_type)
@@ -1189,12 +1200,24 @@ CONTAINS
     
     subroutine set_dynamic_emission_std_eul()
       implicit none
+      character(len=24) :: chEmCnt
+      logical :: ifGpuEmis
       
-      call reset_map_to_val(cld%mapEmis, 0.0)
-      call reset_map_to_val(cld%mapPx_emis, 0.0)
-      call reset_map_to_val(cld%mapPy_emis, 0.0)
-      call reset_map_to_val(cld%mapPz_emis, 0.0)
+      ifGpuEmis = fu_gpu_emis_now()
+      if (.not. ifGpuEmis .and. gpu_maps_dev) &
+          & call gpu_adv_sync_maps(cld%mapConc, cld%mapPx_conc, cld%mapPy_conc, cld%mapPz_conc)
+      chEmCnt = 'emis_reset_maps'; call start_count(chCounterNm = chEmCnt)
+      if (.not. (ifGpuEmis .and. gpu_emis_prev)) then   ! GPU mode leaves mapEmis cleared
+        call reset_map_to_val(cld%mapEmis, 0.0)
+        call reset_map_to_val(cld%mapPx_emis, 0.0)
+        call reset_map_to_val(cld%mapPy_emis, 0.0)
+        call reset_map_to_val(cld%mapPz_emis, 0.0)
+      endif
+      if (ifGpuEmis) call gpu_adv_put_maps_now(cld%mapConc, cld%mapPx_conc, cld%mapPy_conc, cld%mapPz_conc)
+      chEmCnt = 'emis_reset_maps'; call stop_count(chCounterNm = chEmCnt)
       if (error) return
+      gpu_emis_prev = ifGpuEmis
+      call set_gpu_emis_step(ifGpuEmis)
 
       ! Inject the emission to emission mass map
       !
@@ -1206,11 +1229,14 @@ CONTAINS
                                   & cld%interpCoefMeteo2DispHoriz, cld%ifMeteo2DispHorizInterp, &
                                   & cld%interpCoefMeteo2DispVert, cld%ifMeteo2DispVertInterp, &
                                   & tla_traj)
+      call set_gpu_emis_step(.false.)
       if(error)return
+      if (ifGpuEmis) return    ! merged into the transport maps on the device
 
 
 !call report(cld%mapEmis)
 
+      chEmCnt = 'emis_to_transport'; call start_count(chCounterNm = chEmCnt)
       if (fu_if_bulk_eulerian_advection(dynRules%advMethod_Eulerian)) then
         call emis2transpMap_Euler(cld%mapEmis, cld%mapPx_emis, cld%mapPy_emis, cld%mapPz_emis, &
                                 & cld%mapConc, cld%mapPx_conc, cld%mapPy_conc, cld%mapPz_conc, &
@@ -1224,10 +1250,79 @@ CONTAINS
                                            & cld%mapAerosol, &
                                            & fu_ChemRunSetup(chemRules))
       end if
+      chEmCnt = 'emis_to_transport'; call stop_count(chCounterNm = chEmCnt)
 
 !call report(cld%mapConc)
 
     end subroutine set_dynamic_emission_std_eul
+
+    !================================================================================
+
+    logical function fu_gpu_emis_now()
+      !
+      ! Cell-list area emission and the merge on the device: needs the GPU transport state (made at
+      ! the first horizontal step), moment advection, one source id, no TLA emission map, no
+      ! emission output, and every area source of the supported kind (see gpu_area_src_sizes).
+      !
+      implicit none
+      type(c_ptr) :: hs
+      character(len=16) :: chEnv
+      type(TchemicalRunSetup), pointer :: crs
+      integer(4), dimension(:), allocatable :: refStart, refSp
+      real(4), dimension(:), allocatable :: refFr
+      integer :: iSp, iRef, nRef, nSpE
+      logical :: ifOk
+
+      fu_gpu_emis_now = .false.
+      if (gpu_emis_state < 0 .or. .not. gpu_emis_allowed) return
+      if (gpu_emis_state == 0) then
+        chEnv = ''
+        call get_environment_variable('SILAM_GPU_EMIS', chEnv)
+        if (trim(chEnv) /= '1') then
+          gpu_emis_state = -1
+          return
+        endif
+      endif
+      if (fu_if_bulk_eulerian_advection(dynRules%advMethod_Eulerian)) return
+      if (defined(tla_traj)) return
+      if (fu_if_dump_emission_flux(em_source)) return
+      hs = fu_gpu_adv_handle()
+      if (.not. c_associated(hs)) return
+      if (gpu_emis_state == 0) then
+        gpu_emis_state = -1
+        crs => fu_ChemRunSetup(chemRules)
+        nSpE = cld%mapEmis%nSpecies
+        if (cld%mapEmis%nSrc /= 1 .or. cld%mapConc%nSrc /= 1 .or. nSpE > 128) then
+          call msg('GPU emission: several source ids or >128 emission species, CPU emission')
+          return
+        endif
+        nRef = 0
+        do iSp = 1, nSpE
+          if (crs%refEmis2Transp_nbr(iSp)%nRefSpecies > 0) then
+            call msg('GPU emission: number-concentration references, CPU emission')
+            return
+          endif
+          nRef = nRef + crs%refEmis2Transp_mass(iSp)%nRefSpecies
+        end do
+        allocate(refStart(nSpE+1), refSp(max(nRef,1)), refFr(max(nRef,1)))
+        refStart(1) = 0
+        do iSp = 1, nSpE
+          refStart(iSp+1) = refStart(iSp)
+          do iRef = 1, crs%refEmis2Transp_mass(iSp)%nRefSpecies
+            refStart(iSp+1) = refStart(iSp+1) + 1
+            refSp(refStart(iSp+1)) = crs%refEmis2Transp_mass(iSp)%indSpeciesTo(iRef) - 1
+            refFr(refStart(iSp+1)) = crs%refEmis2Transp_mass(iSp)%fract(iRef)
+          end do
+        end do
+        call gpu_emis_setup(em_source, hs, nSpE, refStart, refSp, refFr, ifOk)
+        deallocate(refStart, refSp, refFr)
+        if (error) return
+        if (.not. ifOk) return
+        call msg('GPU emission is on')
+        gpu_emis_state = 1
+      endif
+      fu_gpu_emis_now = .true.
+    end function fu_gpu_emis_now
     
     !================================================================================
     
@@ -1338,6 +1433,15 @@ CONTAINS
     end subroutine set_dynamic_emission_std_lagr
 
   end subroutine set_dynamic_emission
+
+  !**********************************************************************************************
+
+  subroutine set_gpu_emis_allowed(ifAllowed)
+    ! GPU emission keeps the area emission out of mapEmis: not while that map is output
+    implicit none
+    logical, intent(in) :: ifAllowed
+    gpu_emis_allowed = ifAllowed
+  end subroutine set_gpu_emis_allowed
 
 
   !**********************************************************************************************
@@ -1587,6 +1691,7 @@ endif
     type(Tchem_rules), intent(inout) :: chemRules
     type(Tdynamics_rules), intent(in) :: dynRules
     type(silja_logical), intent(in) :: ifDryDep_cumulative_in_output, ifWetDep_cumulative_in_output
+    logical :: ifOcdDone
 
     ! Imported parameters with intent INOUT or POINTER
     TYPE(silam_pollution_cloud), pointer :: cld
@@ -1608,6 +1713,8 @@ endif
     ! The main transformation is either Lagrangian or Eulerian, selector is encapsulated because
     ! we either call it here - in forward mode - or after deposition in adjoint mode.
     !
+    if (gpu_maps_dev .and. .not. (fu_ccol_resident() .and. dynRules%simulation_type == eulerian_flag)) &
+        & call gpu_adv_sync_maps(cld%mapConc, cld%mapPx_conc, cld%mapPy_conc, cld%mapPz_conc)
     if(fu_interval_positive(timestep)) call do_transformation()            ! the main transformation
 
     if (debug_level > 0 .and. fu_interval_positive(timestep)) then
@@ -1640,6 +1747,8 @@ endif
       !
       ! If the optical density structure is prepared, it has to be filled-in
       !
+      if(cld%ifMakeOpticalDensity .and. gpu_maps_dev) &
+          & call gpu_adv_sync_maps(cld%mapConc, cld%mapPx_conc, cld%mapPy_conc, cld%mapPz_conc)
       if(cld%ifMakeOpticalDensity)then
         call start_count("optical_density")
         call make_optical_dens_map(cld%mapConc, &
@@ -1659,7 +1768,14 @@ endif
         ! density map in the below call
         !
         call start_count("optical_column_depth")
-        call make_optical_column_depth_map(cld%mapConc, &
+        ifOcdDone = .false.
+        if (.not. cld%ifMakeOpticalDensity) &      ! GPU column chemistry run mode: on the device
+           & call ccol_optical_column_depth(cld%mapConc, cld%mapOptColDepth, fu_chemRunSetup(chemRules), &
+                                          & fu_optical_rules(chemRules), .false., ifOcdDone)
+        if (.not. ifOcdDone .and. gpu_maps_dev) &
+           & call gpu_adv_sync_maps(cld%mapConc, cld%mapPx_conc, cld%mapPy_conc, cld%mapPz_conc)
+        if (.not. ifOcdDone) &
+        & call make_optical_column_depth_map(cld%mapConc, &
                                            & met_buf, disp_buf, &
                                            & cld%interpCoefMeteo2DispHoriz, &
                                            & cld%interpCoefMeteo2DispVert, &
@@ -1669,6 +1785,9 @@ endif
                                            & fu_optical_rules(chemRules), &
                                            & fu_chemRunSetup(chemRules), &
                                            & cld%mapOptDns) 
+        if (.not. (ifOcdDone .or. cld%ifMakeOpticalDensity)) &   ! check mode: compare with the GPU
+           & call ccol_optical_column_depth(cld%mapConc, cld%mapOptColDepth, fu_chemRunSetup(chemRules), &
+                                          & fu_optical_rules(chemRules), .true., ifOcdDone)
         call stop_count("optical_column_depth")
         if(error)return
       endif
@@ -3987,5 +4106,22 @@ endif
     cloud%pBoundaryBuffer%perturb_boundaries = .true.
 
   end subroutine set_boundary_scaling
+
+
+  !*****************************************************************
+
+  subroutine gpu_cloud_maps_to_host(cloud, ifLowestOnly)
+    ! Device-resident transport maps (SILAM_GPU_RESIDENT) to the host before host code reads them:
+    ! all four maps, or only the lowest level of the mass map (the device keeps the newest copy).
+    implicit none
+    TYPE(silam_pollution_cloud), intent(inout), target :: cloud
+    logical, intent(in) :: ifLowestOnly
+    if (.not. gpu_maps_dev) return
+    if (ifLowestOnly) then
+      call gpu_adv_get_lowest(cloud%mapConc)
+    else
+      call gpu_adv_sync_maps(cloud%mapConc, cloud%mapPx_conc, cloud%mapPy_conc, cloud%mapPz_conc)
+    endif
+  end subroutine gpu_cloud_maps_to_host
 
 END MODULE pollution_cloud

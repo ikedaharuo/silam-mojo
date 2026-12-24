@@ -45,6 +45,7 @@ MODULE source_terms_time_params
   public get_overlapping_slots
   public add_input_needs_meteo_dependence
   public fu_meteodep_model
+  public fu_daily_tempr2m_ptr   ! the daily-mean 2 m temperature used by fu_meteodep_emis_scaling (GPU emission)
   public get_temp_dep_from_namelist
   public IS4FIRES_vertical_profile
   public fire_plume_rise_v2
@@ -1807,6 +1808,14 @@ endif
     end select   ! dependence model type
       
   end function fu_meteodep_emis_scaling
+
+  !*************************************************************
+
+  function fu_daily_tempr2m_ptr() result(p)
+    implicit none
+    real, dimension(:), pointer :: p
+    p => fldDailyTempr2m
+  end function fu_daily_tempr2m_ptr
   
   !*************************************************************
   

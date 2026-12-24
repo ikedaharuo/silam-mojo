@@ -73,6 +73,11 @@ MODULE source_terms_area
   public inject_emission_area_source_field
   public count_emission_area_source_cellist
   public inject_emission_area_source_cellist
+  public prepare_area_src_stripes
+  public gpu_area_src_sizes     ! GPU emission: sizes of a cell-list source and whether the GPU can take it
+  public gpu_area_src_fill      ! GPU emission: static description of a cell-list source
+  public gpu_area_src_step      ! GPU emission: per-step state of a cell-list source
+  public gpu_area_tz_table      ! GPU emission: local hour and weekday of every time zone now
   public check_cells
   public force_source_into_grid
   public unpack_a_src_from_nc
@@ -282,6 +287,9 @@ MODULE source_terms_area
                                  & cellDispGrd_fx => null(), cellDispGrd_fy => null()
     real, dimension(:,:), pointer :: cell_val => null(), cellDispGrd_val =>null()
     integer, dimension(:), allocatable :: CellTZindex ! Index of timezone used for local and solar time
+    ! Cells of each OpenMP stripe (mod(iy,nThreads)), ascending: stripeCell(stripeOff(t)+1:stripeOff(t+1))
+    integer :: nStripeThreads = 0
+    integer, dimension(:), allocatable :: stripeOff, stripeCell
     !
     ! Environment for field-based emission definition
     !
@@ -5578,6 +5586,39 @@ endif
 
   !*******************************************************************************************
 
+  subroutine prepare_area_src_stripes(a_src, nThreads)
+    ! Splits the cell list into the y-stripes of inject_emission_area_source_cellist (once):
+    ! each thread then visits only its own cells, in the same order as before.
+    implicit none
+    TYPE(silam_area_source), INTENT(inout) :: a_src
+    integer, intent(in) :: nThreads
+    integer :: iCell, iT
+    integer, dimension(:), allocatable :: cnt
+    if (a_src%ifFieldGiven .or. nThreads < 1) return
+    if (a_src%nStripeThreads == nThreads .and. allocated(a_src%stripeOff)) return
+    if (allocated(a_src%stripeOff)) deallocate(a_src%stripeOff)
+    if (allocated(a_src%stripeCell)) deallocate(a_src%stripeCell)
+    allocate(a_src%stripeOff(0:nThreads), a_src%stripeCell(max(a_src%nCellsDispGrd,1)), cnt(0:nThreads-1))
+    cnt = 0
+    do iCell = 1, a_src%nCellsDispGrd
+      iT = mod(nint(a_src%cellDispGrd_fy(iCell)), nThreads)
+      cnt(iT) = cnt(iT) + 1
+    end do
+    a_src%stripeOff(0) = 0
+    do iT = 0, nThreads-1
+      a_src%stripeOff(iT+1) = a_src%stripeOff(iT) + cnt(iT)
+    end do
+    cnt = 0
+    do iCell = 1, a_src%nCellsDispGrd
+      iT = mod(nint(a_src%cellDispGrd_fy(iCell)), nThreads)
+      cnt(iT) = cnt(iT) + 1
+      a_src%stripeCell(a_src%stripeOff(iT) + cnt(iT)) = iCell
+    end do
+    a_src%nStripeThreads = nThreads
+  end subroutine prepare_area_src_stripes
+
+  !*****************************************************************
+
   subroutine inject_emission_area_source_cellist(a_src, &
                                        & mapEmis, mapCoordX, mapCoordY, mapCoordZ, &
                                        & met_buf, &
@@ -5615,7 +5656,7 @@ endif
 
     ! Local variables
     integer :: iSlot, iLev, ix, iy, iSrc, iCell, nLevs, iCellX, iCellY, iDescr, iFile, fs, &
-             & iSpecies, nSpecies,  iSpeciesEmis
+             & iSpecies, nSpecies,  iSpeciesEmis, kCell, kCellStart, kCellEnd
     real :: fMassTmp, fCellTotal, fWeightPast, fLevFraction, duration_sec, fTmp, fMetScaling
     real, pointer :: fPtr 
 
@@ -5702,7 +5743,19 @@ endif
       endif
 
       ! Now go cell-wise
-      do iCell = 1, a_src%nCellsDispGrd
+      if (a_src%nStripeThreads == nThreads) then   ! own stripe only (see prepare_area_src_stripes)
+        kCellStart = a_src%stripeOff(iThread) + 1
+        kCellEnd = a_src%stripeOff(iThread+1)
+      else
+        kCellStart = 1
+        kCellEnd = a_src%nCellsDispGrd
+      endif
+      do kCell = kCellStart, kCellEnd
+        if (a_src%nStripeThreads == nThreads) then
+          iCell = a_src%stripeCell(kCell)
+        else
+          iCell = kCell
+        endif
 
         iCellY = nint(a_src%cellDispGrd_fy(iCell))
 
@@ -5811,6 +5864,158 @@ endif
 
 
   end subroutine inject_emission_area_source_cellist
+
+
+  !*****************************************************************
+  !
+  ! GPU emission of the cell-list area sources (see emis_kernel in lib_hadv.mojo): the static
+  ! description of a source, packed once, and its per-step state. Indices are zero-based.
+  !
+  !*****************************************************************
+
+  subroutine gpu_area_src_sizes(a_src, nC, nD, nS, ifOk)
+    ! Sizes of a cell-list source; ifOk = the GPU reproduces inject_emission_area_source_cellist for it
+    implicit none
+    TYPE(silam_area_source), INTENT(in) :: a_src
+    integer, intent(out) :: nC, nD, nS
+    logical, intent(out) :: ifOk
+    integer :: iCell, ix, iy
+    nC = 0; nD = 0; nS = 0
+    ifOk = .false.
+    if (a_src%ifFieldGiven) return       ! field sources stay on the CPU (they set no column flags)
+    nC = max(a_src%nCellsDispGrd, 0)
+    nD = a_src%nDescriptors
+    if (nD > 0) nS = sum(a_src%nSpeciesInDescr(1:nD))
+    ifOk = a_src%ifMultiLevelFixed .and. .not. a_src%ems2wholeABL .and. a_src%id_nbr == 1
+    if (a_src%ifTemprDependent) ifOk = ifOk .and. a_src%rulesMeteoDep%indMeteoDepModelSwitch == 3101 ! heating vs T
+    if (a_src%ifUseTimeVarCoef .and. a_src%tz_index <= 0 .and. nC > 0) &
+                                  & ifOk = ifOk .and. allocated(a_src%CellTZindex)
+    if (nC > 0) ifOk = ifOk .and. associated(a_src%levFractDispVert) .and. associated(a_src%fzDisp)
+    do iCell = 1, nC
+      ix = nint(a_src%cellDispGrd_fx(iCell))
+      iy = nint(a_src%cellDispGrd_fy(iCell))
+      if (ix < 1 .or. ix > nx_dispersion .or. iy < 1 .or. iy > ny_dispersion) ifOk = .false.
+    end do
+  end subroutine gpu_area_src_sizes
+
+  !*****************************************************************
+
+  subroutine gpu_area_src_fill(a_src, nz, iDescrBase, iDspBase, iValBase, &
+                             & cellCol, cellP, cellTz, cellVal, srcI, srcF, srcLev, dscI, dscT, dspI, dspF)
+    ! Static description: cells (column, in-cell position, time zone, descriptor values), the source
+    ! (descriptor base and count, flags: 1 time-varying, 2 cell-wise time zone, 4 temperature-dependent;
+    ! T0, dE/dT, min emission; level fraction and z position per dispersion level), the descriptors
+    ! (species base and count, hour/weekday/month indices) and their species (index, unit factor).
+    implicit none
+    TYPE(silam_area_source), INTENT(in) :: a_src
+    integer, intent(in) :: nz, iDescrBase, iDspBase, iValBase
+    integer(4), dimension(:), intent(out) :: cellCol, cellTz, srcI, dscI, dspI
+    real(4), dimension(:), intent(out) :: cellP, srcF, srcLev, dscT, dspF
+    real(4), dimension(:), intent(inout) :: cellVal
+    integer :: iCell, iDescr, iSp, nD, nC, k, ix, iy, iFlags
+    nC = max(a_src%nCellsDispGrd, 0)
+    nD = a_src%nDescriptors
+    do iCell = 1, nC
+      ix = nint(a_src%cellDispGrd_fx(iCell))
+      iy = nint(a_src%cellDispGrd_fy(iCell))
+      cellCol(iCell) = ix - 1 + nx_dispersion * (iy - 1)
+      cellP(2*iCell-1) = a_src%cellDispGrd_fx(iCell) - ix
+      cellP(2*iCell) = a_src%cellDispGrd_fy(iCell) - iy
+      cellTz(iCell) = 0
+      if (a_src%ifUseTimeVarCoef .and. a_src%tz_index <= 0) cellTz(iCell) = a_src%CellTZindex(iCell) - 1
+      do iDescr = 1, nD
+        cellVal(iValBase + (iCell-1)*nD + iDescr) = a_src%cellDispGrd_val(iDescr, iCell)
+      end do
+    end do
+    iFlags = 0
+    if (a_src%ifUseTimeVarCoef) iFlags = iFlags + 1
+    if (a_src%ifUseTimeVarCoef .and. a_src%tz_index <= 0) iFlags = iFlags + 2
+    if (a_src%ifTemprDependent) iFlags = iFlags + 4
+    srcI(1:4) = (/iDescrBase, nD, iFlags, 0/)
+    srcF(1:3) = 0.
+    if (a_src%ifTemprDependent) srcF(1:3) = (/a_src%rulesMeteoDep%fT0, a_src%rulesMeteoDep%fdEdT, &
+                                            & a_src%rulesMeteoDep%fMinEmission/)
+    srcLev(1:2*nz) = 0.
+    if (nC > 0) then
+      do k = 1, nz
+        srcLev(2*k-1) = a_src%levFractDispVert(k)
+        srcLev(2*k) = a_src%fzDisp(k)
+      end do
+    endif
+    k = iDspBase
+    do iDescr = 1, nD
+      dscI(2*iDescr-1) = k
+      dscI(2*iDescr) = a_src%nSpeciesInDescr(iDescr)
+      dscT(43*(iDescr-1)+1 : 43*(iDescr-1)+24) = 0.
+      dscT(43*(iDescr-1)+25 : 43*(iDescr-1)+31) = 0.
+      dscT(43*(iDescr-1)+32 : 43*iDescr) = 0.
+      if (a_src%ifUseTimeVarCoef) then
+        dscT(43*(iDescr-1)+1 : 43*(iDescr-1)+24) = a_src%indHour(iDescr, 1:24)
+        dscT(43*(iDescr-1)+25 : 43*(iDescr-1)+31) = a_src%indDay(iDescr, 1:7)
+        dscT(43*(iDescr-1)+32 : 43*iDescr) = a_src%indMonth(iDescr, 1:12)
+      endif
+      do iSp = 1, a_src%nSpeciesInDescr(iDescr)
+        k = k + 1
+        dspI(k - iDspBase) = a_src%pEmisSpeciesMapping(iSp, iDescr) - 1
+        dspF(k - iDspBase) = a_src%fDescr2SpeciesUnit(iSp, iDescr)
+      end do
+    end do
+  end subroutine gpu_area_src_fill
+
+  !*****************************************************************
+
+  subroutine gpu_area_src_step(a_src, now, iSlotStart, iSlotEnd, iSecWeek, st)
+    ! Per-step state: active (as the early returns of inject_emission_area_source_cellist),
+    ! local hour and weekday (zero-based) of a source with a single time zone.
+    implicit none
+    TYPE(silam_area_source), INTENT(in) :: a_src
+    type(silja_time), intent(in) :: now
+    integer, intent(in) :: iSlotStart, iSlotEnd, iSecWeek
+    integer(4), dimension(3), intent(out) :: st
+    integer :: iMon, iTmp
+    integer(4) :: iMyOffsetSec
+    st = 0
+    if (a_src%ifFieldGiven .or. a_src%nCellsDispGrd < 1) return
+    iMon = fu_mon(now)
+    if (all(a_src%indMonth(1:a_src%nDescriptors,iMon) == 0)) return
+    if (iSlotStart >= iSlotEnd) return
+    st(1) = 1
+    if (a_src%ifUseTimeVarCoef .and. a_src%tz_index > 0) then
+      iMyOffsetSec = TZ_offset(a_src%tz_index)
+      st(2) = modulo(iSecWeek + iMyOffsetSec, i_seconds_in_day) / i_seconds_in_hour
+      iTmp = TZ_special_date_now(a_src%tz_index)
+      if (iTmp == 0) then
+        st(3) = modulo(iSecWeek + iMyOffsetSec, i_seconds_in_week)/ i_seconds_in_day
+      else
+        st(3) = iTmp - 1
+      endif
+    endif
+  end subroutine gpu_area_src_step
+
+  !*****************************************************************
+
+  subroutine gpu_area_tz_table(now, iSecWeek, tzs)
+    ! Seconds since the start of the UTC week and, per time zone, local hour and weekday (zero-based)
+    implicit none
+    type(silja_time), intent(in) :: now
+    integer, intent(out) :: iSecWeek
+    integer(4), dimension(:), intent(out) :: tzs
+    type(silja_time) :: StartOfWeek
+    integer :: iTz, iTmp
+    integer(4) :: iMyOffsetSec
+    StartOfWeek = fu_Start_Of_Day_utc(now) - fu_set_interval_d(real(fu_weekday(now)-1))
+    iSecWeek = nint(fu_sec(now-StartOfWeek),4)
+    do iTz = 1, number_of_time_zones
+      iMyOffsetSec = TZ_offset(iTz)
+      tzs(2*iTz-1) = modulo(iSecWeek + iMyOffsetSec, i_seconds_in_day) / i_seconds_in_hour
+      iTmp = TZ_special_date_now(iTz)
+      if (iTmp == 0) then
+        tzs(2*iTz) = modulo(iSecWeek + iMyOffsetSec, i_seconds_in_week)/ i_seconds_in_day
+      else
+        tzs(2*iTz) = iTmp - 1
+      endif
+    end do
+  end subroutine gpu_area_tz_table
 
 
   !***************************************************************************************

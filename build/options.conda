@@ -26,4 +26,4 @@ LFLAGS = -L$(HOME)/silam/env/lib -Wl,-rpath,$(HOME)/silam/env/lib -fopenmp -llap
 # silam-gpu (Mojo) chemistry library and its runtime
 GPUDIR = $(HOME)/silam/silam-gpu/build
 MODULARLIB = $(HOME)/projects/mini-wrf/.venv/lib/python3.12/site-packages/modular/lib
-GPULIBS = -L$(GPUDIR) -lcb5 -Wl,-rpath,$(GPUDIR) -Wl,-rpath-link,$(MODULARLIB) -Wl,-rpath,$(MODULARLIB)
+GPULIBS = -L$(GPUDIR) -lhadv -Wl,-rpath,$(GPUDIR) -Wl,-rpath-link,$(MODULARLIB) -Wl,-rpath,$(MODULARLIB)

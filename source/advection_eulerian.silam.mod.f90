@@ -21,6 +21,7 @@ MODULE advection_eulerian
 !  use silam_levels
 !  use advection_eulerian_v4
   use advection_eulerian_v5
+  use chem_dep_cbm5_SOA, only : gpu_maps_dev
 
   !$use OMP_LIB
 
@@ -194,7 +195,7 @@ CONTAINS
     type(Tchem_rules), intent(in) :: chem_rules
     logical, intent(in) :: have_negatives
     TYPE(silja_wdr), INTENT(in) :: wdr
-    logical :: ifMoments
+    logical :: ifMoments, ifGpuDone, ifResident
     logical, save :: ifFirst = .true.
 
     ! Local declarations:
@@ -212,6 +213,7 @@ CONTAINS
 
 
     ifMoments = .false. ! Centers of mass in mass map
+    ifResident = fu_gpu_resident()   ! the maps stay on the device after the transport
 
 
     select case(advection_method)
@@ -236,7 +238,17 @@ CONTAINS
         if (.not. ifXfirst) then
            counter_name = 'Vertical transport'
            call start_count(chCounterNm=counter_name)
-           call adv_diffusion_vertical_v5(mapConc, &
+           call gpu_adv_keep_maps(.not. ifXfirst .or. ifResident)   ! H follows (or resident): leave the maps on the device
+           call adv_diffusion_vertical_v5_gpu(mapConc, mapPx_conc, mapPy_conc, mapPz_conc, mapAerosol, &
+                             & aer_att_surf, cld_att_surf, aer_att_0, cld_att_0, &
+                             & interpCoefMeteo2DispHoriz, ifMeteo2DispHorizInterp, met_buf, disp_buf, &
+                             & timestep_sec, weight_past, now, garbage_mass, bottom_mass, top_mass, &
+                             & mapDryDep, mapCnc2m, pBoundaryBuffer, chem_rules, &
+                             & have_negatives, wdr, ifMoments, ifXfirst, ifGpuDone)
+           if (error) return
+           if (.not. ifGpuDone) call gpu_adv_sync_maps(mapConc, mapPx_conc, mapPy_conc, mapPz_conc)
+           if (.not. ifGpuDone) &
+         & call adv_diffusion_vertical_v5(mapConc, &
                              & mapPx_conc, mapPy_conc, mapPz_conc, &
                              & mapAerosol, &
                              & aer_att_surf, cld_att_surf, aer_att_0, cld_att_0, &
@@ -263,7 +275,15 @@ CONTAINS
 
         counter_name = 'Horizontal transport'
         call start_count(chCounterNm=counter_name)
-        call adv_euler_Galp_xy_v5(mapConc, mapPx_conc, &
+        call gpu_adv_keep_maps(ifXfirst .or. ifResident)   ! V follows (or resident): leave the maps on the device
+        call adv_euler_Galp_xy_v5_gpu(mapConc, mapPx_conc, mapPy_conc, mapPz_conc, disp_buf, &
+                                    & timestep_sec, weight_past, garbage_mass, &
+                                    & x0_mass, xM_mass, y0_mass, yM_mass, &
+                                    & chem_rules, ifMoments, have_negatives, pBoundaryBuffer, ifXfirst, ifGpuDone)
+        if (error) return
+        if (.not. ifGpuDone) call gpu_adv_sync_maps(mapConc, mapPx_conc, mapPy_conc, mapPz_conc)
+        if (.not. ifGpuDone) &
+        & call adv_euler_Galp_xy_v5(mapConc, mapPx_conc, &
                                 & mapPy_conc, mapPz_conc, &
                                 & disp_buf, &
                                 & timestep_sec, weight_past, &
@@ -277,7 +297,17 @@ CONTAINS
         if (ifXfirst) then 
            counter_name = 'Vertical transport'
            call start_count(chCounterNm=counter_name)
-           call adv_diffusion_vertical_v5(mapConc, &
+           call gpu_adv_keep_maps(.not. ifXfirst .or. ifResident)   ! H follows (or resident): leave the maps on the device
+           call adv_diffusion_vertical_v5_gpu(mapConc, mapPx_conc, mapPy_conc, mapPz_conc, mapAerosol, &
+                             & aer_att_surf, cld_att_surf, aer_att_0, cld_att_0, &
+                             & interpCoefMeteo2DispHoriz, ifMeteo2DispHorizInterp, met_buf, disp_buf, &
+                             & timestep_sec, weight_past, now, garbage_mass, bottom_mass, top_mass, &
+                             & mapDryDep, mapCnc2m, pBoundaryBuffer, chem_rules, &
+                             & have_negatives, wdr, ifMoments, ifXfirst, ifGpuDone)
+           if (error) return
+           if (.not. ifGpuDone) call gpu_adv_sync_maps(mapConc, mapPx_conc, mapPy_conc, mapPz_conc)
+           if (.not. ifGpuDone) &
+         & call adv_diffusion_vertical_v5(mapConc, &
                              & mapPx_conc, mapPy_conc, mapPz_conc, &
                              & mapAerosol, &
                              & aer_att_surf, cld_att_surf, aer_att_0, cld_att_0, &
@@ -305,6 +335,15 @@ CONTAINS
                      & fu_name(advection_method), 'advect_eulerian_cloud')
     end select  !  advection
 
+
+    call gpu_adv_keep_maps(.false.)
+    if (ifResident .and. gpu_maps_dev) then   ! the maps stay on the device: flip there
+      if (ifMoments) call gpu_adv_flip_cm(have_negatives)
+      ifMoments = .false.
+    else
+      call gpu_adv_sync_maps(mapConc, mapPx_conc, mapPy_conc, mapPz_conc)
+    endif
+    if (error) return
 
     if (debug_level > 0) call msg('Sum of mapConc after transport', sum(mapConc%arm))
 

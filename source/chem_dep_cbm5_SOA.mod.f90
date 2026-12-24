@@ -26,6 +26,7 @@ module chem_dep_cbm5_SOA
   private
 
   public set_chem_rules_cbm5_SOA
+  public cb5_gpu_col_params, fu_cb5_ch4_base   ! GPU column chemistry
   public set_missing
   
   public registerSpeciescbm5_SOA
@@ -94,9 +95,13 @@ module chem_dep_cbm5_SOA
   ! transform_maps runs in two passes: pass 1 packs every cell (transform_cbm5_SOA with gpu_icell),
   ! cb5_gpu_run integrates all cells on the GPU, pass 2 unpacks (cb5_gpu_unpack_cell).
   public fu_cb5_gpu_wanted, cb5_gpu_setup, cb5_gpu_run, cb5_gpu_unpack_cell
+  public cb5_set_transport_handle, fu_cb5_gpu_handle
+  public cb5_gpu_pinned, fu_cb5_transport_handle
   include 'cbm5_SOA_gpu_nphoto.inc'
   integer, private, save :: gpu_wanted = -1
   type(c_ptr), private, save :: gpu_h = c_null_ptr
+  logical, public, save :: gpu_maps_dev = .false.  ! the device holds the newest transport maps (host copy stale)
+  type(c_ptr), private, save :: gpu_hs_transport = c_null_ptr  ! the GPU transport state (same device context)
   integer, private, save :: gpu_nmax = 0
   real(c_float), private, pointer, save :: g_conc(:,:) => null(), g_fix(:,:) => null(), &
        & g_met(:,:) => null(), g_photo(:,:) => null(), g_hst(:) => null(), g_vol(:) => null()
@@ -105,6 +110,12 @@ module chem_dep_cbm5_SOA
   interface
     function c_cb5_create(nmax) bind(C, name='cb5_create') result(h)
       import :: c_ptr, c_int64_t
+      integer(c_int64_t), value :: nmax
+      type(c_ptr) :: h
+    end function
+    function c_cb5_create_shared(hs, nmax) bind(C, name='cb5_create_shared') result(h)
+      import :: c_ptr, c_int64_t
+      type(c_ptr), value :: hs
       integer(c_int64_t), value :: nmax
       type(c_ptr) :: h
     end function
@@ -160,6 +171,23 @@ CONTAINS
 
   !************************************************************************************
 
+  subroutine cb5_set_transport_handle(hs)
+    ! The GPU transport state: the solver is then created on its device context
+    implicit none
+    type(c_ptr), intent(in) :: hs
+    gpu_hs_transport = hs
+  end subroutine cb5_set_transport_handle
+
+  !************************************************************************************
+
+  function fu_cb5_gpu_handle() result(h)
+    implicit none
+    type(c_ptr) :: h
+    h = gpu_h
+  end function fu_cb5_gpu_handle
+
+  !************************************************************************************
+
   subroutine cb5_gpu_setup(rules, ncells)
     ! Create the GPU solver for ncells cells (once) and map its pinned host arrays
     implicit none
@@ -177,7 +205,16 @@ CONTAINS
       call set_error('GPU library does not match this cbm5_SOA mechanism', 'cb5_gpu_setup')
       return
     endif
-    gpu_h = c_cb5_create(int(ncells, c_int64_t))
+    if (c_associated(gpu_hs_transport)) then
+      gpu_h = c_cb5_create_shared(gpu_hs_transport, int(ncells, c_int64_t))
+    else
+      gpu_h = c_cb5_create(int(ncells, c_int64_t))
+    endif
+    if (.not. c_associated(gpu_h)) then
+      call msg_warning('GPU chemistry could not be created (GPU memory?): using the CPU', 'cb5_gpu_setup')
+      gpu_wanted = 0
+      return
+    endif
     gpu_nmax = ncells
     call c_f_pointer(c_cb5_host_ptr(gpu_h, 0_c_int32_t), g_conc, [ncells, num_species_cbm5_SOA])
     call c_f_pointer(c_cb5_host_ptr(gpu_h, 1_c_int32_t), g_fix, [ncells, num_fixed_cbm5_SOA])
@@ -1118,6 +1155,92 @@ CONTAINS
     n = num_species_cbm5_SOA + 1 !!! FIXME TODO
     
   end function fu_tla_size_cbm5_SOA
+
+
+  subroutine cb5_gpu_col_params(nPhoto, slots, ii, m2m)
+    ! GPU column chemistry: LUT reaction index of each GPU photolysis slot (pack_photo applied to the
+    ! identity), (iNO, iXO2, iHO2) 1-based, mol2molec
+    implicit none
+    integer, intent(in) :: nPhoto
+    integer, dimension(:), intent(out) :: slots, ii
+    real, intent(out) :: m2m
+    real(precision_cbm5_SOA), dimension(nPhoto) :: photo
+    real, dimension(gpu_nphoto_expected) :: keep
+    integer :: i
+    do i = 1, nPhoto
+      photo(i) = real(i, precision_cbm5_SOA)
+    end do
+    keep(:) = g_photo(1, 1:gpu_nphoto_expected)
+    call pack_photo(1, photo)
+    slots(1:gpu_nphoto_expected) = nint(g_photo(1, 1:gpu_nphoto_expected))
+    g_photo(1, 1:gpu_nphoto_expected) = keep(:)
+    ii(1:3) = (/iNO, iXO2, iHO2/)
+    m2m = mol2molec
+  end subroutine cb5_gpu_col_params
+
+  real function fu_cb5_ch4_base(rules, now) result(cCH4)
+    ! The CH4 mixing ratio of transform_cbm5_SOA before the altitude/latitude factors
+    implicit none
+    type(Tchem_rules_cbm5_SOA), intent(in) :: rules
+    type(silja_time), intent(in) :: now
+    real :: fYear
+    fYear = fu_year(now)
+    if (fYear > 2019.0) then
+       cCH4 = (4.09e-5 / 46.1) * (0.83 + 1.5e-3*(fYear-1800) + 0.012 * (fYear-1930) / (1.+exp((1920-fYear)/50.)))
+    elseif (fYear > 2006.0) then
+       cCH4 = (6.668006993*fYear-11603.725)*1e-9
+    elseif (fYear > 1980.0) then
+       cCH4 = (1491.64+283.0*sin((fYear-1980)*Pi/52.0)**0.42)*1e-9
+    elseif (fYear > 1900.0) then
+       cCH4 = exp(6.06038980e-07*fYear**3-3.48031329e-03*fYear**2+6.66681891*fYear-4253.08570)*1e-9
+    elseif (fYear > 1750.0) then
+       cCH4 = exp(4.13844474e-08*fYear**3-2.20634143e-04*fYear**2+0.393026442*fYear-227.357323)*1e-9
+    else
+       cCH4 = 0.694e-6
+    end if
+    select case (rules%SSP_scenario)
+    case (126)
+       if (fYear > 2030.96) then
+          cCH4 = 1e-9*(fYear-2531.4470)*(-1.121980e-04*fYear**2+4.805063e-01*fYear-516.70428)
+       elseif (fYear > 2015.0) then
+          cCH4 = 1e-9*(fYear-1994.5813)*(5.226406e-02*fYear**2-213.9618*fYear+219018.796)
+       end if
+    case (245)
+       if (fYear > 2064.0) then
+          cCH4 = 0.07661546e-9*((fYear-2183.4402)*(fYear-2065.0686))+1.900e-6
+       elseif (fYear > 2045.15) then
+          cCH4 = -0.17979529e-9*((fYear-2141.859)*(fYear-1927.600))
+       elseif (fYear > 2015.0) then
+          cCH4 = -0.27385343e-9*((fYear-2129.231)*(fYear-1956.383))
+       end if
+    case (370)
+       if (fYear > 2015.0) then
+          cCH4 = 18.36646e-9*(fYear-1915.9262)
+       end if
+    case default
+    end select
+  end function fu_cb5_ch4_base
+
+
+  subroutine cb5_gpu_pinned(conc, fix, met, photo, hst, vol, gsum)
+    ! The pinned host arrays of the solver (GPU column chemistry check mode)
+    implicit none
+    real(c_float), pointer :: conc(:,:), fix(:,:), met(:,:), photo(:,:), hst(:), vol(:)
+    real(c_double), pointer :: gsum(:)
+    conc => g_conc
+    fix => g_fix
+    met => g_met
+    photo => g_photo
+    hst => g_hst
+    vol => g_vol
+    gsum => g_gsum
+  end subroutine cb5_gpu_pinned
+
+  function fu_cb5_transport_handle() result(h)
+    implicit none
+    type(c_ptr) :: h
+    h = gpu_hs_transport
+  end function fu_cb5_transport_handle
 
 END MODULE chem_dep_cbm5_SOA
 
