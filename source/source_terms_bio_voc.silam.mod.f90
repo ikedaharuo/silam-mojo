@@ -27,6 +27,8 @@ MODULE source_terms_bio_voc
   public create_source_containing_grid
   public source_2_second_grid
   public compute_emission_for_bio_voc
+  public bvoc_gpu_add
+  public bvoc_gpu_run
   public fu_bio_voc_emis_owned_quantity
   public fu_name
   public fu_source_nbr
@@ -114,6 +116,11 @@ MODULE source_terms_bio_voc
   ! Parameters for biogenic emission
   !
   integer, public, parameter :: emisGuenther_updated_v1 = 601
+
+  ! The device copy of the (one) source: month of the uploaded emission factors, cell coordinates
+  ! and the host cos(zenith) of the time step (kept: the copy to the device reads it)
+  integer, private, save :: bv_gpu_mon = -1
+  real(4), dimension(:), allocatable, target, private, save :: bv_lat, bv_lon, bv_cosz
   
   integer, private, parameter :: totBiomass  = 1             ! indices in the arEmisFactor
   integer, private, parameter :: emsIsoprene = 2
@@ -1297,6 +1304,167 @@ CONTAINS
     end do
   end subroutine report_bio_voc_src
 
+
+
+
+  !*************************************************************************
+
+  subroutine bvoc_gpu_add(bvoc_src, hs, nh, ifOk)
+    !
+    ! Hands the source to the device (adv/emisnat.mojo bvoc_kernel): Guenther updated v1, at most
+    ! 31 layers, isoprene and/or monoterpene in different emission species.
+    !
+    use, intrinsic :: iso_c_binding
+    implicit none
+    type(silam_bio_voc_source), intent(in), target :: bvoc_src
+    type(c_ptr), intent(in) :: hs, nh
+    logical, intent(out) :: ifOk
+
+    interface
+      function c_nat_bvoc_add(hs, nh, nsp, slotsp, nlev, levfr, fz, ifcc, hasiso, hasmono, fiso, fmono) &
+                            & bind(C, name='nat_bvoc_add') result(r)
+        import :: c_ptr, c_int32_t, c_float
+        type(c_ptr), value :: hs, nh, slotsp, levfr, fz
+        integer(c_int32_t), value :: nsp, nlev, ifcc, hasiso, hasmono
+        real(c_float), value :: fiso, fmono
+        integer(c_int32_t) :: r
+      end function c_nat_bvoc_add
+    end interface
+
+    integer(4), dimension(2), target :: slotsp
+    real(4), dimension(:), allocatable, target :: levfr, fz
+    integer :: nlev, nsp, ix, iy, i, ifcc, hasiso, hasmono
+
+    ifOk = .false.
+    if (bvoc_src%emisMethod /= emisGuenther_updated_v1) return
+    nlev = bvoc_src%nLevsDispVert
+    if (nlev < 1 .or. nlev > 31) return
+    if (.not. allocated(bvoc_src%arEmisFactor)) return
+    if (size(bvoc_src%arEmisFactor,1) < emsMonoterpTemprLight .or. &
+      & size(bvoc_src%arEmisFactor,2) /= nx_dispersion .or. &
+      & size(bvoc_src%arEmisFactor,3) /= ny_dispersion .or. size(bvoc_src%arEmisFactor,4) /= 12) return
+    nsp = 0
+    hasiso = 0
+    hasmono = 0
+    if (bvoc_src%ind_emis_isoprene /= int_missing) then
+      nsp = nsp + 1
+      slotsp(nsp) = bvoc_src%adaptor%iSp(bvoc_src%ind_emis_isoprene) - 1
+      hasiso = 1
+    endif
+    if (bvoc_src%ind_emis_monoterpene /= int_missing) then
+      nsp = nsp + 1
+      slotsp(nsp) = bvoc_src%adaptor%iSp(bvoc_src%ind_emis_monoterpene) - 1
+      hasmono = 1
+    endif
+    if (nsp < 1) return
+    if (nsp == 2) then
+      if (slotsp(1) == slotsp(2)) return
+    endif
+    ifcc = 0
+    if (bvoc_src%swSource == total_cloud_cover_flag) then
+      ifcc = 1
+      allocate(bv_lat(nx_dispersion*ny_dispersion), bv_lon(nx_dispersion*ny_dispersion), &
+             & bv_cosz(nx_dispersion*ny_dispersion))
+      do iy = 1, ny_dispersion
+        do ix = 1, nx_dispersion
+          i = ix + (iy-1)*nx_dispersion
+          bv_lat(i) = fu_lat_geographical_from_grid(real(ix), real(iy), dispersion_grid)
+          bv_lon(i) = fu_lon_geographical_from_grid(real(ix), real(iy), dispersion_grid)
+        end do
+      end do
+      if (error) return
+    endif
+    allocate(levfr(nlev), fz(nlev))
+    levfr(1:nlev) = bvoc_src%levFractDispVert(1:nlev)
+    fz(1:nlev) = bvoc_src%fzDisp(1:nlev)
+    bv_gpu_mon = -1
+    ifOk = c_nat_bvoc_add(hs, nh, int(nsp, c_int32_t), c_loc(slotsp), int(nlev, c_int32_t), &
+                        & c_loc(levfr), c_loc(fz), int(ifcc, c_int32_t), int(hasiso, c_int32_t), &
+                        & int(hasmono, c_int32_t), real(bvoc_src%factor_emis_isoprene, c_float), &
+                        & real(bvoc_src%factor_emis_monoterpene, c_float)) == 0
+  end subroutine bvoc_gpu_add
+
+
+  !*************************************************************************
+
+  subroutine bvoc_gpu_run(bvoc_src, met_buf, hs, nh, now, timestep)
+    !
+    ! One time step of the source on the device; emis_run adds it. The month's emission factors
+    ! go up when the month changes; cos(zenith) is computed here as compute_emission_for_bio_voc does.
+    !
+    use, intrinsic :: iso_c_binding
+    implicit none
+    type(silam_bio_voc_source), intent(in), target :: bvoc_src
+    type(Tfield_buffer), pointer :: met_buf
+    type(c_ptr), intent(in) :: hs, nh
+    type(silja_time), intent(in) :: now
+    type(silja_interval), intent(in) :: timestep
+
+    interface
+      function c_nat_bvoc_ef(hs, nh, ef) bind(C, name='nat_bvoc_ef') result(r)
+        import :: c_ptr, c_int32_t
+        type(c_ptr), value :: hs, nh, ef
+        integer(c_int32_t) :: r
+      end function c_nat_bvoc_ef
+      function c_nat_bvoc_run(hs, nh, ts, sha, shb, t2m, sw, ps, cosz) bind(C, name='nat_bvoc_run') result(r)
+        import :: c_ptr, c_int32_t, c_float
+        type(c_ptr), value :: hs, nh, t2m, sw, ps, cosz
+        real(c_float), value :: ts, sha, shb
+        integer(c_int32_t) :: r
+      end function c_nat_bvoc_run
+    end interface
+
+    real(4), dimension(:,:), allocatable, target :: ef
+    integer :: iMon, ix, iy, i, ncol, indT2m, indSW, indP
+    type(c_ptr) :: pPs, pCz
+
+    ncol = nx_dispersion*ny_dispersion
+    iMon = fu_mon(now)
+    if (iMon /= bv_gpu_mon) then
+      allocate(ef(ncol,4))
+      do iy = 1, ny_dispersion
+        do ix = 1, nx_dispersion
+          i = ix + (iy-1)*nx_dispersion
+          ef(i,1) = bvoc_src%arEmisFactor(totBiomass,ix,iy,iMon)
+          ef(i,2) = bvoc_src%arEmisFactor(emsIsoprene,ix,iy,iMon)
+          ef(i,3) = bvoc_src%arEmisFactor(emsMonoterpTempr,ix,iy,iMon)
+          ef(i,4) = bvoc_src%arEmisFactor(emsMonoterpTemprLight,ix,iy,iMon)
+        end do
+      end do
+      if (c_nat_bvoc_ef(hs, nh, c_loc(ef)) /= 0) then
+        call set_error('nat_bvoc_ef failed', 'bvoc_gpu_run')
+        return
+      endif
+      bv_gpu_mon = iMon
+    endif
+
+    indT2m = fu_index(met_buf, temperature_2m_flag)
+    indSW = fu_index(met_buf, bvoc_src%swSource)
+    if (error .or. indT2m < 1 .or. indSW < 1) then
+      call set_error('Cannot find T2m or the SW source field', 'bvoc_gpu_run')
+      return
+    endif
+    pPs = c_null_ptr
+    pCz = c_null_ptr
+    if (bvoc_src%swSource == total_cloud_cover_flag) then
+      indP = fu_index(met_buf, ground_pressure_flag)
+      if (error .or. indP < 1) then
+        call set_error('Cannot find Ps', 'bvoc_gpu_run')
+        return
+      endif
+      pPs = c_loc(met_buf%p2d(indP)%present%ptr(1))
+      !$OMP PARALLEL DO default(none) shared(bv_cosz, bv_lat, bv_lon, now, ncol) private(i)
+      do i = 1, ncol
+        bv_cosz(i) = max(fu_solar_zenith_angle_cos(bv_lon(i), bv_lat(i), now), 0.)
+      end do
+      !$OMP END PARALLEL DO
+      pCz = c_loc(bv_cosz)
+    endif
+    if (c_nat_bvoc_run(hs, nh, real(abs(fu_sec(timestep)), c_float), real(Ashrae%a, c_float), &
+                     & real(Ashrae%b, c_float), c_loc(met_buf%p2d(indT2m)%present%ptr(1)), &
+                     & c_loc(met_buf%p2d(indSW)%present%ptr(1)), pPs, pCz) /= 0) &
+        & call set_error('nat_bvoc_run failed', 'bvoc_gpu_run')
+  end subroutine bvoc_gpu_run
 
 END MODULE source_terms_bio_voc
 

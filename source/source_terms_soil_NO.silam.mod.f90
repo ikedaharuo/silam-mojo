@@ -24,6 +24,8 @@ MODULE source_terms_soil_NO
   public link_source_to_species
   public source_2_second_grid
   public compute_emission_for_soil_NO
+  public soil_NO_gpu_add    ! the source on the device (lib_hadv.mojo nat_sno_*)
+  public soil_NO_gpu_run
   public fu_soil_NO_emis_owned_quantity
   public fu_name
   public fu_source_nbr
@@ -613,6 +615,87 @@ CONTAINS
     end do    ! ny_dispersion
 
   end subroutine compute_emission_for_soil_NO
+
+
+  !*************************************************************************
+
+  subroutine soil_NO_gpu_add(soil_NO_src, hs, nh, ifOk)
+    !
+    ! Hands the source to the device (adv/emisnat.mojo sno_kernel), at most 31 layers.
+    !
+    use, intrinsic :: iso_c_binding
+    implicit none
+    type(silam_soil_NO_source), intent(in), target :: soil_NO_src
+    type(c_ptr), intent(in) :: hs, nh
+    logical, intent(out) :: ifOk
+
+    interface
+      function c_nat_sno_add(hs, nh, nsp, slotsp, nlev, levfr, fz) bind(C, name='nat_sno_add') result(r)
+        import :: c_ptr, c_int32_t
+        type(c_ptr), value :: hs, nh, slotsp, levfr, fz
+        integer(c_int32_t), value :: nsp, nlev
+        integer(c_int32_t) :: r
+      end function c_nat_sno_add
+    end interface
+
+    integer(4), dimension(:), allocatable, target :: slotsp
+    real(4), dimension(:), allocatable, target :: levfr, fz
+    integer :: nlev, nsp, iSp
+
+    ifOk = .false.
+    nlev = soil_NO_src%nLevsDispVert
+    nsp = soil_NO_src%nSpecies
+    if (nlev < 1 .or. nlev > 31 .or. nsp < 1) return
+    allocate(slotsp(nsp), levfr(nlev), fz(nlev))
+    do iSp = 1, nsp
+      slotsp(iSp) = soil_NO_src%adaptor%iSp(iSp) - 1
+    end do
+    levfr(1:nlev) = soil_NO_src%levFractDispVert(1:nlev)
+    fz(1:nlev) = soil_NO_src%fzDisp(1:nlev)
+    ifOk = c_nat_sno_add(hs, nh, int(nsp, c_int32_t), c_loc(slotsp), int(nlev, c_int32_t), &
+                       & c_loc(levfr), c_loc(fz)) == 0
+  end subroutine soil_NO_gpu_add
+
+
+  !*************************************************************************
+
+  subroutine soil_NO_gpu_run(met_buf, disp_buf, hs, nh, timestep)
+    !
+    ! One time step of the source on the device (fields and kernel); emis_run adds it.
+    !
+    use, intrinsic :: iso_c_binding
+    implicit none
+    type(Tfield_buffer), pointer :: met_buf, disp_buf
+    type(c_ptr), intent(in) :: hs, nh
+    type(silja_interval), intent(in) :: timestep
+
+    interface
+      function c_nat_sno_run(hs, nh, ts, sm, snow, landfr, t2m, rh, n0) bind(C, name='nat_sno_run') result(r)
+        import :: c_ptr, c_int32_t, c_float
+        type(c_ptr), value :: hs, nh, sm, snow, landfr, t2m, rh, n0
+        real(c_float), value :: ts
+        integer(c_int32_t) :: r
+      end function c_nat_sno_run
+    end interface
+
+    real, dimension(:), pointer :: pSoilVolumeWater, pSnowWEQDepth, pLandFr, ptemp2m, prelhum2m, pNOEmis0
+
+    if(fu_fails(fu_index(met_buf, soil_moisture_vol_frac_nwp_flag, pSoilVolumeWater) /= int_missing, &
+              & 'Failed soil moisture input','soil_NO_gpu_run'))return
+    if(fu_fails(fu_index(met_buf, water_eq_snow_depth_flag, pSnowWEQDepth) /= int_missing, &
+              & 'Failed water_eq_snow_depth_flag','soil_NO_gpu_run'))return
+    if(fu_fails(fu_index(met_buf, fraction_of_land_flag, pLandFr) /= int_missing, &
+              & 'Failed fraction_of_land_flag','soil_NO_gpu_run'))return
+    if(fu_fails(fu_index(met_buf, temperature_2m_flag, ptemp2m) /= int_missing, &
+              & 'Failed 2m temperature index','soil_NO_gpu_run'))return
+    if(fu_fails(fu_index(met_buf, relative_humidity_2m_flag, prelhum2m) /= int_missing, &
+              & 'Failed 2m relative humidity index','soil_NO_gpu_run'))return
+    if(fu_fails(fu_index(disp_buf, soil_NO_emis_0_flag, pNOEmis0) /= int_missing, &
+              & 'Failed soil_NO_emis_0_flag','soil_NO_gpu_run'))return
+    if (c_nat_sno_run(hs, nh, real(abs(fu_sec(timestep)), c_float), c_loc(pSoilVolumeWater(1)), &
+                    & c_loc(pSnowWEQDepth(1)), c_loc(pLandFr(1)), c_loc(ptemp2m(1)), c_loc(prelhum2m(1)), &
+                    & c_loc(pNOEmis0(1))) /= 0) call set_error('nat_sno_run failed', 'soil_NO_gpu_run')
+  end subroutine soil_NO_gpu_run
 
 
   !********************************************************************************************

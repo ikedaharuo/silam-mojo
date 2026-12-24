@@ -107,6 +107,7 @@ MODULE source_terms_general
   public assimilation_request_emis
   public observe_params_emission
   public inject_params_emission
+  public emis_prof_mark
   public add_tla_emission
 
 
@@ -307,6 +308,11 @@ MODULE source_terms_general
   integer(4), dimension(:), allocatable, target, private, save :: ge_srcs, ge_tzs, ge_othStart, ge_othSp
   real(4), dimension(:), allocatable, target, private, save :: ge_dscm, ge_tday, ge_othV
   real(r8k), dimension(:), allocatable, target, private, save :: ge_fmi
+  ! Natural sources computed on the device (adv/emisnat.mojo): common data, per-kind state
+  ! (0 undecided, 1 on the device, -1 on the CPU)
+  type(c_ptr), private, save :: gpu_nat_h = c_null_ptr
+  integer, private, save :: gpu_nat_state = 0, gpu_sslt_state = 0, gpu_dms_state = 0, gpu_sno_state = 0
+  integer, private, save :: gpu_bvoc_state = 0, gpu_wbd_state = 0
 
   interface
     function c_emis_create(hs, nent, nval, nsrc, ndescr, ndsp, nspe, nref, ntz, &
@@ -320,16 +326,24 @@ MODULE source_terms_general
                           & dsci, dsct, dspi, dspf, refstart, refsp, reffr
       type(c_ptr) :: h
     end function c_emis_create
-    function c_emis_run(hs, es, mon, srcs, dscm, tzs, tday, noth, othstart, othsp, othv, fmi) &
+    function c_emis_run(hs, es, mon, srcs, dscm, tzs, tday, noth, othstart, othsp, othv, fmi, nh) &
                                                               & bind(C, name='emis_run') result(r)
       import :: c_ptr, c_int32_t, c_int64_t
       type(c_ptr), value :: hs, es
       integer(c_int32_t), value :: mon
       type(c_ptr), value :: srcs, dscm, tzs, tday
       integer(c_int64_t), value :: noth
-      type(c_ptr), value :: othstart, othsp, othv, fmi
+      type(c_ptr), value :: othstart, othsp, othv, fmi, nh
       integer(c_int32_t) :: r
     end function c_emis_run
+    function c_nat_create(hs, nmet, ncoef, gidx, cidx, cw, dx, dy) bind(C, name='nat_create') result(h)
+      import :: c_ptr, c_int32_t, c_int64_t
+      type(c_ptr), value :: hs
+      integer(c_int64_t), value :: nmet
+      integer(c_int32_t), value :: ncoef
+      type(c_ptr), value :: gidx, cidx, cw, dx, dy
+      type(c_ptr) :: h
+    end function c_nat_create
   end interface
 
 
@@ -5622,6 +5636,7 @@ call msg('Dumping Px')
 
     ! Local variables
     integer :: iSrc, iThread, nThreads, iTmp, iSp
+    logical :: ifTmp
     real, dimension(:), pointer :: fWork
     real, dimension(:,:), pointer :: fMassTimeCommon
     real, dimension(:,:,:,:), pointer :: emsTLA !! Actually just an image of the emission massmap
@@ -5698,6 +5713,7 @@ call msg('Dumping Px')
     if(em_src%arMeteoDependencies(1) /= int_missing) &
                               & call prepare_injection_meteodep(disp_buf, em_src%arMeteoDependencies)
     
+    call emis_prof_mark('meteodep')
     islotStart => fu_work_int_array(2*em_src%n_area)
     islotEnd   => islotStart(em_src%n_area+1:2*em_src%n_area)
     ! Cell lists split into the OpenMP stripes once (each thread then visits only its own cells)
@@ -5708,6 +5724,7 @@ call msg('Dumping Px')
                     & call prepare_area_src_stripes(em_src%a_ptr(iSrc)%a_src, iTmp)
     enddo
 
+    call emis_prof_mark('stripes')
     chEmCnt = 'emis_area_cellist'; call start_count(chCounterNm = chEmCnt)
     fWork => fu_work_array(em_src%n_area*max_descriptors_in_source)
     fMassTimeCommon(1:max_descriptors_in_source, 1:em_src%n_area) => &
@@ -5770,6 +5787,7 @@ call msg('Dumping Px')
       endif
     enddo
     !$OMP END PARALLEL
+    call emis_prof_mark('cellist_count')
     if (gpu_emis_on) call gpu_emis_pack_step(em_src, now, fMassTimeCommon, islotStart, islotEnd)
     call free_work_array(islotStart)
     call free_work_array(fWork)
@@ -5784,6 +5802,7 @@ call msg('Dumping Px')
 
     chEmCnt = 'emis_area_cellist'; call stop_count(chCounterNm = chEmCnt)
     chEmCnt = 'emis_other_sources'; call start_count(chCounterNm = chEmCnt)
+    call emis_prof_mark('cellist')
     do iSrc=1,em_src%n_area                                        !========== AREA With field
       if ( em_src%a_ptr(iSrc)%a_src%ifFieldGiven ) then
         call inject_emission_area_source_field(em_src%a_ptr(iSrc)%a_src, &
@@ -5800,7 +5819,28 @@ call msg('Dumping Px')
       endif
     enddo
 
+    call emis_prof_mark('afield')
     do iSrc=1,em_src%n_bio_voc                                      !========= Bio VOC
+      if (gpu_emis_on .and. em_src%n_bio_voc == 1 .and. ifSpeciesMoment) then
+        if (gpu_bvoc_state == 0) then
+          gpu_bvoc_state = -1
+          call gpu_nat_common(interpCoefMeteo2DispHoriz, ifMetHorizInterp)
+          if (error) return
+          if (c_associated(gpu_nat_h)) then
+            call bvoc_gpu_add(em_src%bvoc_ptr(iSrc)%bvoc_src, gpu_emis_hs, gpu_nat_h, ifTmp)
+            if (error) return
+            if (ifTmp) then
+              gpu_bvoc_state = 1
+              call msg('GPU emission: bio VOC on the device')
+            endif
+          endif
+        endif
+        if (gpu_bvoc_state == 1) then
+          call bvoc_gpu_run(em_src%bvoc_ptr(iSrc)%bvoc_src, met_buf, gpu_emis_hs, gpu_nat_h, now, timestep)
+          if (error) return
+          cycle
+        endif
+      endif
       call compute_emission_for_bio_voc(em_src%bvoc_ptr(iSrc)%bvoc_src, &
                                       & met_buf, disp_buf, & 
                                       & now, &      ! current time
@@ -5812,6 +5852,7 @@ call msg('Dumping Px')
       if(error)return
     end do
 
+    call emis_prof_mark('bvoc')
     do iSrc=1,em_src%n_bomb                                        !========= BOMB
       call inject_emission_euler_b_src(em_src%b_ptr(iSrc)%b_src, &
                                         & mapEmis, mapCoordX_emis, mapCoordY_emis, mapCoordZ_emis, &
@@ -5824,6 +5865,7 @@ call msg('Dumping Px')
       if(error)return
     enddo
     
+    call emis_prof_mark('bomb')
     if(em_src%n_fire>0)call prepare_inject_fire_src(met_buf)
     do iSrc=1,em_src%n_fire                                       !========== FIRES
       call inject_emission_euler_fire_src(em_src%fire_ptr(iSrc)%fire_src, &
@@ -5839,6 +5881,7 @@ call msg('Dumping Px')
       if(error)return
     enddo
 
+    call emis_prof_mark('fire')
     if(em_src%n_NH3>0)call prepare_inject_NH3_src(met_buf)
     do iSrc=1,em_src%n_NH3                                       !========== NH3
       call compute_emission_NH3_src(em_src%NH3_ptr(iSrc)%NH3_src, &
@@ -5852,6 +5895,7 @@ call msg('Dumping Px')
       if(error)return
     enddo
 
+    call emis_prof_mark('nh3')
     if(em_src%n_point > 0)call prepare_inject_p_src(met_buf)
     do iSrc=1,em_src%n_point                                       !========== POINT
       call inject_emission_euler_p_src(em_src%p_ptr(iSrc)%p_src, &
@@ -5867,6 +5911,7 @@ call msg('Dumping Px')
       if(error)return
     enddo
 
+    call emis_prof_mark('point')
     do iSrc=1,em_src%n_pollen                                      !========= POLLEN
       call compute_emission_for_pollen(em_src%pollen_ptr(iSrc)%pollen_src, &
                                      & met_buf, disp_buf, & 
@@ -5881,7 +5926,28 @@ call msg('Dumping Px')
       if(error)return
     end do
 
+    call emis_prof_mark('pollen')
     do iSrc=1,em_src%n_sea_salt                                    !========= SEA SALT
+      if (gpu_emis_on .and. em_src%n_sea_salt == 1) then
+        if (gpu_sslt_state == 0) then
+          gpu_sslt_state = -1
+          call gpu_nat_common(interpCoefMeteo2DispHoriz, ifMetHorizInterp)
+          if (error) return
+          if (c_associated(gpu_nat_h)) then
+            call sslt_gpu_add(em_src%sslt_ptr(iSrc)%sslt_src, gpu_emis_hs, gpu_nat_h, ifTmp)
+            if (error) return
+            if (ifTmp) then
+              gpu_sslt_state = 1
+              call msg('GPU emission: sea salt on the device')
+            endif
+          endif
+        endif
+        if (gpu_sslt_state == 1) then
+          call sslt_gpu_run(em_src%sslt_ptr(iSrc)%sslt_src, met_buf, gpu_emis_hs, gpu_nat_h, timestep)
+          if (error) return
+          cycle
+        endif
+      endif
       call compute_emission_for_sea_salt(em_src%sslt_ptr(iSrc)%sslt_src, &
                                        & met_buf, disp_buf, & 
                                        & now, &                   ! current time
@@ -5893,7 +5959,28 @@ call msg('Dumping Px')
       if(error)return
     end do
 
+    call emis_prof_mark('sslt')
     do iSrc=1,em_src%n_wb_dust                                    !========= WIND-BLOWN DUST
+      if (gpu_emis_on .and. em_src%n_wb_dust == 1 .and. ifSpeciesMoment) then
+        if (gpu_wbd_state == 0) then
+          gpu_wbd_state = -1
+          call gpu_nat_common(interpCoefMeteo2DispHoriz, ifMetHorizInterp)
+          if (error) return
+          if (c_associated(gpu_nat_h)) then
+            call wb_dust_gpu_add(em_src%wbdust_ptr(iSrc)%wbdust_src, gpu_emis_hs, gpu_nat_h, ifTmp)
+            if (error) return
+            if (ifTmp) then
+              gpu_wbd_state = 1
+              call msg('GPU emission: wind-blown dust on the device')
+            endif
+          endif
+        endif
+        if (gpu_wbd_state == 1) then
+          call wb_dust_gpu_run(met_buf, disp_buf, gpu_emis_hs, gpu_nat_h, timestep)
+          if (error) return
+          cycle
+        endif
+      endif
       call compute_emission_for_wb_dust(em_src%wbdust_ptr(iSrc)%wbdust_src, &
                                       & met_buf, disp_buf, & 
                                       & now, &                   ! current time
@@ -5905,6 +5992,7 @@ call msg('Dumping Px')
       if(error)return
     end do
 
+    call emis_prof_mark('wbdust')
     do iSrc=1,em_src%n_rd_dust                                    !========= ROAD DUST
       call compute_emission_for_rd_dust(em_src%rddust_ptr(iSrc)%rddust_src, &
                                       & met_buf, disp_buf, &
@@ -5916,7 +6004,29 @@ call msg('Dumping Px')
                                       & fMassInjected)           ! output
       if(error)return
     end do
+    call emis_prof_mark('rddust')
     do iSrc=1,em_src%n_dms                                    !========= DMS
+      if (gpu_emis_on .and. em_src%n_dms == 1) then
+        if (gpu_dms_state == 0) then
+          gpu_dms_state = -1
+          call gpu_nat_common(interpCoefMeteo2DispHoriz, ifMetHorizInterp)
+          if (error) return
+          if (c_associated(gpu_nat_h)) then
+            call dms_gpu_add(em_src%dms_ptr(iSrc)%dms_src, gpu_emis_hs, gpu_nat_h, nx_dispersion, &
+                           & ny_dispersion, ifTmp)
+            if (error) return
+            if (ifTmp) then
+              gpu_dms_state = 1
+              call msg('GPU emission: DMS on the device')
+            endif
+          endif
+        endif
+        if (gpu_dms_state == 1) then
+          call dms_gpu_run(em_src%dms_ptr(iSrc)%dms_src, met_buf, gpu_emis_hs, gpu_nat_h, now, timestep)
+          if (error) return
+          cycle
+        endif
+      endif
       call compute_emission_for_dms(em_src%dms_ptr(iSrc)%dms_src, &
                                   & met_buf, disp_buf, & 
                                   & now, &                   ! current time
@@ -5928,6 +6038,7 @@ call msg('Dumping Px')
       if(error)return
     end do
 
+    call emis_prof_mark('dms')
     do iSrc=1,em_src%n_volc                                       !========== VOLCANO
       call inject_emission_euler_volc_src(em_src%volc_ptr(iSrc)%volc_src, &
                                         & mapEmis, mapCoordX_emis, mapCoordY_emis, mapCoordZ_emis, &
@@ -5942,7 +6053,28 @@ call msg('Dumping Px')
       if(error)return
     enddo
 
+    call emis_prof_mark('volc')
     do iSrc=1,em_src%n_soil_NO                                    !========= SOIL NO
+      if (gpu_emis_on .and. em_src%n_soil_NO == 1) then
+        if (gpu_sno_state == 0) then
+          gpu_sno_state = -1
+          call gpu_nat_common(interpCoefMeteo2DispHoriz, ifMetHorizInterp)
+          if (error) return
+          if (c_associated(gpu_nat_h)) then
+            call soil_NO_gpu_add(em_src%soilno_ptr(iSrc)%soilno_src, gpu_emis_hs, gpu_nat_h, ifTmp)
+            if (error) return
+            if (ifTmp) then
+              gpu_sno_state = 1
+              call msg('GPU emission: soil NO on the device')
+            endif
+          endif
+        endif
+        if (gpu_sno_state == 1) then
+          call soil_NO_gpu_run(met_buf, disp_buf, gpu_emis_hs, gpu_nat_h, timestep)
+          if (error) return
+          cycle
+        endif
+      endif
       call compute_emission_for_soil_NO(em_src%soilno_ptr(iSrc)%soilno_src, &
                                       & met_buf, disp_buf, &
                                       & now, &                   ! current time
@@ -5954,6 +6086,7 @@ call msg('Dumping Px')
       if(error)return
     end do
 
+    call emis_prof_mark('soilno')
     if (gpu_emis_on) then
       call gpu_emis_inject(mapEmis, mapCoordX_emis, mapCoordY_emis, mapCoordZ_emis, now, fMassInjected)
       if (error) return
@@ -5973,9 +6106,84 @@ call msg('Dumping Px')
 
 !call msg('Grand total of emission map after emission:',sum(mapEmis%arM(:,:,:,:,:)))
 
+    call emis_prof_mark('gpu_inject')
     chEmCnt = 'emis_other_sources'; call stop_count(chCounterNm = chEmCnt)
   end subroutine inject_emission_eulerian
 
+
+  !****************************************************************************************
+
+  subroutine emis_prof_mark(tag)
+    ! SILAM_EMIS_PROF=1: print the wall time since the previous mark (emission phases)
+    implicit none
+    character(len=*), intent(in) :: tag
+    integer, save :: st = -1
+    integer(8), save :: t0 = 0
+    integer(8) :: t, rate
+    character(len=8) :: ev
+    if (st < 0) then
+      call get_environment_variable('SILAM_EMIS_PROF', ev)
+      st = 0
+      if (ev == '1') st = 1
+    endif
+    if (st == 0) return
+    call system_clock(t, rate)
+    if (tag /= 'start') call msg('emis_prof ' // trim(tag) // ' ms', real(1000.0d0 * dble(t - t0) / dble(rate)))
+    t0 = t
+  end subroutine emis_prof_mark
+
+
+  !****************************************************************************************
+
+  subroutine gpu_nat_common(interpHoriz, ifHorizInterp)
+    !
+    ! Data shared by the natural sources on the device: the meteo cell of fu_grid_index, the
+    ! one-coefficient horizontal interpolation of fu_get_value (index computed as there) and the
+    ! dispersion cell sizes. Made once; gpu_nat_h stays null if the setup is not covered.
+    !
+    implicit none
+    type(THorizInterpStruct), intent(in) :: interpHoriz
+    logical, intent(in) :: ifHorizInterp
+    integer(4), dimension(:), allocatable, target :: gidx, cidx
+    real(4), dimension(:), allocatable, target :: cw, dx, dy
+    real, dimension(:), pointer :: pdx, pdy
+    integer :: ix, iy, i, ncoef, iCell
+
+    if (gpu_nat_state /= 0) return
+    gpu_nat_state = -1
+    ncoef = 0
+    if (ifHorizInterp) then
+      ncoef = interpHoriz%nCoefs
+      if (ncoef /= 1) then
+        call msg('GPU emission: natural sources need one interpolation coefficient, got', ncoef)
+        return
+      endif
+    endif
+    allocate(gidx(nx_dispersion*ny_dispersion), cidx(nx_dispersion*ny_dispersion), &
+           & cw(nx_dispersion*ny_dispersion), dx(nx_dispersion*ny_dispersion), dy(nx_dispersion*ny_dispersion))
+    do iy = 1, ny_dispersion
+      do ix = 1, nx_dispersion
+        i = ix + (iy-1)*nx_dispersion
+        gidx(i) = fu_grid_index(nx_meteo, ix, iy, interpHoriz) - 1
+        if (ifHorizInterp) then
+          iCell = interpHoriz%indX(1,ix,iy) + (interpHoriz%indY(1,ix,iy) - 1.) * nx_meteo
+          cidx(i) = iCell - 1
+          cw(i) = interpHoriz%weight(1,ix,iy)
+        else
+          cidx(i) = ix + (iy-1)*nx_meteo - 1
+          cw(i) = 1.
+        endif
+      end do
+    end do
+    if (error) return
+    pdx => fu_grid_data(dispersion_cell_x_size_fld)
+    pdy => fu_grid_data(dispersion_cell_y_size_fld)
+    dx(:) = pdx(1:nx_dispersion*ny_dispersion)
+    dy(:) = pdy(1:nx_dispersion*ny_dispersion)
+    gpu_nat_h = c_nat_create(gpu_emis_hs, int(nx_meteo*ny_meteo, c_int64_t), int(ncoef, c_int32_t), &
+                           & c_loc(gidx), c_loc(cidx), c_loc(cw), c_loc(dx), c_loc(dy))
+    if (c_associated(gpu_nat_h)) gpu_nat_state = 1
+  end subroutine gpu_nat_common
 
   !****************************************************************************************
 
@@ -6197,7 +6405,7 @@ call msg('Dumping Px')
     chEmCnt = 'emis_gpu_run'; call start_count(chCounterNm = chEmCnt)
     ires = c_emis_run(gpu_emis_hs, gpu_emis_h, int(fu_mon(now) - 1, c_int32_t), c_loc(ge_srcs), &
                     & c_loc(ge_dscm), c_loc(ge_tzs), c_loc(ge_tday), int(noth, c_int64_t), &
-                    & c_loc(ge_othStart), c_loc(ge_othSp), c_loc(ge_othV), c_loc(ge_fmi))
+                    & c_loc(ge_othStart), c_loc(ge_othSp), c_loc(ge_othV), c_loc(ge_fmi), gpu_nat_h)
     chEmCnt = 'emis_gpu_run'; call stop_count(chCounterNm = chEmCnt)
     if (ires /= 0) then
       call set_error('emis_run failed', 'gpu_emis_inject')

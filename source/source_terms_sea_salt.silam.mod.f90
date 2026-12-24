@@ -39,6 +39,8 @@ MODULE source_terms_sea_salt
   public add_input_needs
   public link_source_to_species
   public compute_emission_for_sea_salt
+  public sslt_gpu_add       ! the source on the device (lib_hadv.mojo nat_sslt_*)
+  public sslt_gpu_run
   public fu_sslt_emis_owned_quantity
   public fu_name
   public fu_source_nbr
@@ -1249,6 +1251,182 @@ CONTAINS
 !             & sslt_src%adaptor%iSp(iSeaSalt), fMassInjected(sslt_src%adaptor%iSp(iSeaSalt)))
 !end do
   end subroutine compute_emission_for_sea_salt
+
+
+  !*************************************************************************
+
+  subroutine sslt_gpu_add(sslt_src, hs, nh, ifOk)
+    !
+    ! Hands the source to the device (adv/emisnat.mojo sslt_kernel) if the GPU covers its setup:
+    ! HYBRID(_AND_SPUME)_WIND_10M with 10 m wind speed, no ice fraction, at most 31 layers.
+    !
+    use, intrinsic :: iso_c_binding
+    use thermodynamic_tools, only : get_gust_lookup_table
+    implicit none
+    type(silam_sea_salt_source), intent(in), target :: sslt_src
+    type(c_ptr), intent(in) :: hs, nh
+    logical, intent(out) :: ifOk
+
+    interface
+      function c_nat_sslt_add(hs, nh, nsp, slotsp, nlev, levfr, fz, nt, ns, fm, fn, sm, sn, isnum, &
+                            & spume, itfix, isfix, nw, nzt, gw, gz, gv, mask, height) &
+                            & bind(C, name='nat_sslt_add') result(r)
+        import :: c_ptr, c_int32_t, c_float
+        type(c_ptr), value :: hs, nh
+        integer(c_int32_t), value :: nsp, nlev, nt, ns, spume, itfix, isfix, nw, nzt
+        type(c_ptr), value :: slotsp, levfr, fz, fm, fn, sm, sn, isnum, gw, gz, gv, mask
+        real(c_float), value :: height
+        integer(c_int32_t) :: r
+      end function c_nat_sslt_add
+    end interface
+
+    integer(4), dimension(:), allocatable, target :: slotsp, isnum
+    real(4), dimension(:), allocatable, target :: levfr, fz, gw, gz, mask
+    real(4), dimension(:,:,:), allocatable, target :: fm, fn
+    real(4), dimension(:,:), allocatable, target :: sm, sn, gv
+    real, dimension(:), pointer :: pSrcMask
+    integer :: nsp, nlev, nw, nzt, iSp, iTfix, iSfix
+    integer(c_int32_t) :: ires
+
+    ifOk = .false.
+    if (sslt_src%emisMethod /= emisHybrid_w10m .and. sslt_src%emisMethod /= emisHybrid_spume_w10m) return
+    if (sslt_src%uWindFlag /= u_10m_flag .or. sslt_src%ifIceFractionCounts) return
+    nsp = sslt_src%nSpecies
+    nlev = sslt_src%nLevsDispVert
+    if (nsp < 1 .or. nlev < 1 .or. nlev > 31) return
+
+    allocate(slotsp(nsp), isnum(nsp), levfr(nlev), fz(nlev))
+    do iSp = 1, nsp
+      slotsp(iSp) = sslt_src%adaptor%iSp(iSp) - 1
+      isnum(iSp) = merge(1, 0, sslt_src%ifNumberFlux(iSp))
+    end do
+    levfr(1:nlev) = sslt_src%levFractDispVert(1:nlev)
+    fz(1:nlev) = sslt_src%fzDisp(1:nlev)
+    allocate(fm(nsp,nWaterTemps,nSalinities), fn(nsp,nWaterTemps,nSalinities), &
+           & sm(nsp,nSalinities), sn(nsp,nSalinities))
+    fm(:,:,:) = sslt_src%fluxPerModeMass(1:nsp,1:nWaterTemps,1:nSalinities)
+    fn(:,:,:) = sslt_src%fluxPerModeNbr(1:nsp,1:nWaterTemps,1:nSalinities)
+    if (sslt_src%emisMethod == emisHybrid_spume_w10m) then
+      sm(:,:) = sslt_src%fluxPerModeSpumeMass(1:nsp,1:nSalinities)
+      sn(:,:) = sslt_src%fluxPerModeSpumeNbr(1:nsp,1:nSalinities)
+    else
+      sm = 0.
+      sn = 0.
+    endif
+    iTfix = 0
+    if (sslt_src%iWaterTempHandling == static_value) then   ! as compute_emission_for_sea_salt
+      iTfix = int((sslt_src%defaultWaterTempr - fMinWaterTemp) / stepWaterTemp + 0.5) + 1
+      iTfix = max(1,min(nWaterTemps,iTfix))
+    endif
+    iSfix = 0
+    if (.not. sslt_src%ifWaterSalinityCounts) then
+      iSfix = int((sslt_src%defaultWaterSalinity-fMinSalinity) / stepSalinity + 0.5) + 1
+      iSfix = max(1,min(nSalinities,iSfix))
+    endif
+    call get_gust_lookup_table(3., nw, nzt, gw, gz, gv)   ! Wind10m_power of compute_emission_for_sea_salt
+    if (error .or. nw < 2 .or. nzt < 2) return
+    pSrcMask => fu_grid_data(sslt_src%source_mask)
+    allocate(mask(nx_dispersion*ny_dispersion))
+    mask(:) = pSrcMask(1:nx_dispersion*ny_dispersion)
+
+    ires = c_nat_sslt_add(hs, nh, int(nsp, c_int32_t), c_loc(slotsp), int(nlev, c_int32_t), c_loc(levfr), &
+                        & c_loc(fz), int(nWaterTemps, c_int32_t), int(nSalinities, c_int32_t), c_loc(fm), &
+                        & c_loc(fn), c_loc(sm), c_loc(sn), c_loc(isnum), &
+                        & merge(1_c_int32_t, 0_c_int32_t, sslt_src%emisMethod == emisHybrid_spume_w10m), &
+                        & int(iTfix, c_int32_t), int(iSfix, c_int32_t), int(nw, c_int32_t), &
+                        & int(nzt, c_int32_t), c_loc(gw), c_loc(gz), c_loc(gv), c_loc(mask), 10.0_c_float)
+    ifOk = ires == 0
+  end subroutine sslt_gpu_add
+
+
+  !*************************************************************************
+
+  subroutine sslt_gpu_run(sslt_src, met_buf, hs, nh, timestep)
+    !
+    ! One time step of the source on the device: the meteo fields it reads and the kernel. Its
+    ! contributions are added to the transport maps by the next emis_run.
+    !
+    use, intrinsic :: iso_c_binding
+    implicit none
+    type(silam_sea_salt_source), intent(in), target :: sslt_src
+    type(Tfield_buffer), pointer :: met_buf
+    type(c_ptr), intent(in) :: hs, nh
+    type(silja_interval), intent(in) :: timestep
+
+    interface
+      function c_nat_sslt_run(hs, nh, ts, w10a, w10b, w10mode, w10wp, z0a, z0b, z0mode, z0wp, sst, sal) &
+                            & bind(C, name='nat_sslt_run') result(r)
+        import :: c_ptr, c_int32_t, c_float
+        type(c_ptr), value :: hs, nh, w10a, w10b, z0a, z0b, sst, sal
+        integer(c_int32_t), value :: w10mode, z0mode
+        real(c_float), value :: ts, w10wp, z0wp
+        integer(c_int32_t) :: r
+      end function c_nat_sslt_run
+    end interface
+
+    integer :: indW10m, indZ0, indSal, indWT, iMeteo
+    type(c_ptr) :: w10a, w10b, z0a, z0b, pSST, pSal
+    integer(c_int32_t) :: w10mode, z0mode, ires
+    logical, save :: ifFirstGpu = .true.
+
+    indW10m = fu_index(met_buf, windspeed_10m_flag)
+    indZ0 = fu_index(met_buf, surface_roughness_meteo_flag)
+    if (error .or. indW10m < 1 .or. indZ0 < 1) then
+      call set_error('Failed to find 10m windspeed or z0 field','sslt_gpu_run')
+      return
+    endif
+    call p2d_ptrs(indW10m, w10a, w10b, w10mode)
+    call p2d_ptrs(indZ0, z0a, z0b, z0mode)
+    pSST = c_null_ptr
+    pSal = c_null_ptr
+    if (sslt_src%iWaterTempHandling /= static_value) then
+      indWT = fu_index(met_buf, water_surface_temp_flag)
+      if (error .or. indWT < 1) then
+        call set_error('Failed to find water temperature field','sslt_gpu_run')
+        return
+      endif
+      pSST = c_loc(met_buf%p2d(indWT)%present%ptr(1))
+    endif
+    if (sslt_src%ifWaterSalinityCounts) then
+      indSal = fu_index(met_buf, water_salinity_flag)
+      if (error .or. indSal < 1) then
+        call set_error('Failed to find water salinity field','sslt_gpu_run')
+        return
+      endif
+      if (ifFirstGpu) then   ! as the first call of compute_emission_for_sea_salt
+        do iMeteo = 1, fs_meteo
+          if(met_buf%p2d(indSal)%present%ptr(iMeteo) < 0. .or. &
+           & met_buf%p2d(indSal)%present%ptr(iMeteo) > 1.)then
+            met_buf%p2d(indSal)%present%ptr(iMeteo) = sslt_src%defaultWaterSalinity
+          endif
+        end do
+      endif
+      pSal = c_loc(met_buf%p2d(indSal)%present%ptr(1))
+    endif
+    ifFirstGpu = .false.
+    ires = c_nat_sslt_run(hs, nh, real(abs(fu_sec(timestep)), c_float), w10a, w10b, w10mode, 1.0_c_float, &
+                        & z0a, z0b, z0mode, 1.0_c_float, pSST, pSal)
+    if (ires /= 0) call set_error('nat_sslt_run failed','sslt_gpu_run')
+
+  contains
+
+    subroutine p2d_ptrs(ind, pa, pb, mode)
+      ! fu_get_value(p2d, ..., weight_past=1.): the present field if ready, else past and future
+      integer, intent(in) :: ind
+      type(c_ptr), intent(out) :: pa, pb
+      integer(c_int32_t), intent(out) :: mode
+      if (met_buf%p2d(ind)%present%ifReady) then
+        pa = c_loc(met_buf%p2d(ind)%present%ptr(1))
+        pb = pa
+        mode = 0
+      else
+        pa = c_loc(met_buf%p2d(ind)%past%ptr(1))
+        pb = c_loc(met_buf%p2d(ind)%future%ptr(1))
+        mode = 1
+      endif
+    end subroutine p2d_ptrs
+
+  end subroutine sslt_gpu_run
 
 
   !********************************************************************************************

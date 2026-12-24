@@ -34,6 +34,8 @@ MODULE source_terms_wind_blown_dust
   public link_source_to_species
   public source_2_second_grid
   public compute_emission_for_wb_dust
+  public wb_dust_gpu_add
+  public wb_dust_gpu_run
   public fu_wb_dust_emis_owned_quantity
   public fu_name
   public fu_source_nbr
@@ -2180,5 +2182,94 @@ call free_work_array(sp2%sp)
     
   end subroutine wind_blown_dust_flux4mode
   
+
+
+  !*************************************************************************
+
+  subroutine wb_dust_gpu_add(wb_dust_src, hs, nh, ifOk)
+    !
+    ! Hands the source to the device (adv/emisnat.mojo wbd_kernel): SIMPLE_DUST, at most 31 layers.
+    !
+    use, intrinsic :: iso_c_binding
+    implicit none
+    type(silam_wind_blown_dust_source), intent(in), target :: wb_dust_src
+    type(c_ptr), intent(in) :: hs, nh
+    logical, intent(out) :: ifOk
+
+    interface
+      function c_nat_wbd_add(hs, nh, nsp, slotsp, nlev, levfr, fz, spf) bind(C, name='nat_wbd_add') result(r)
+        import :: c_ptr, c_int32_t
+        type(c_ptr), value :: hs, nh, slotsp, levfr, fz, spf
+        integer(c_int32_t), value :: nsp, nlev
+        integer(c_int32_t) :: r
+      end function c_nat_wbd_add
+    end interface
+
+    integer(4), dimension(:), allocatable, target :: slotsp
+    real(4), dimension(:), allocatable, target :: levfr, fz, spf
+    integer :: nlev, nsp, iSp, jSp
+
+    ifOk = .false.
+    if (wb_dust_src%emisMethod /= simple_dust_flag) return
+    nlev = wb_dust_src%nLevsDispVert
+    nsp = wb_dust_src%nSpecies
+    if (nlev < 1 .or. nlev > 31 .or. nsp < 1) return
+    allocate(slotsp(nsp), levfr(nlev), fz(nlev), spf(nsp))
+    do iSp = 1, nsp
+      slotsp(iSp) = wb_dust_src%adaptor%iSp(iSp) - 1
+      do jSp = 1, iSp-1
+        if (slotsp(jSp) == slotsp(iSp)) return
+      end do
+      if (wb_dust_src%ifNumberFlux(iSp)) then
+        spf(iSp) = wb_dust_src%fluxPerModeNbr(iSp)
+      else
+        spf(iSp) = fu_dry_part_density(wb_dust_src%species(iSp)%material) * wb_dust_src%fluxPerModeVol(iSp)
+      endif
+    end do
+    if (error) return
+    levfr(1:nlev) = wb_dust_src%levFractDispVert(1:nlev)
+    fz(1:nlev) = wb_dust_src%fzDisp(1:nlev)
+    ifOk = c_nat_wbd_add(hs, nh, int(nsp, c_int32_t), c_loc(slotsp), int(nlev, c_int32_t), &
+                       & c_loc(levfr), c_loc(fz), c_loc(spf)) == 0
+  end subroutine wb_dust_gpu_add
+
+
+  !*************************************************************************
+
+  subroutine wb_dust_gpu_run(met_buf, disp_buf, hs, nh, timestep)
+    !
+    ! One time step of the source on the device (present meteo fields); emis_run adds it.
+    !
+    use, intrinsic :: iso_c_binding
+    implicit none
+    type(Tfield_buffer), pointer :: met_buf, disp_buf
+    type(c_ptr), intent(in) :: hs, nh
+    type(silja_interval), intent(in) :: timestep
+
+    interface
+      function c_nat_wbd_run(hs, nh, ts, sm, w10, snow, lai, landfr, e0) bind(C, name='nat_wbd_run') result(r)
+        import :: c_ptr, c_int32_t, c_float
+        type(c_ptr), value :: hs, nh, sm, w10, snow, lai, landfr, e0
+        real(c_float), value :: ts
+        integer(c_int32_t) :: r
+      end function c_nat_wbd_run
+    end interface
+
+    real, dimension(:), pointer :: pSm, pW10, pSnow, pLAI, pLandFr, pE0
+
+    if (fu_index(met_buf, soil_moisture_vol_frac_nwp_flag, pSm) == int_missing .or. &
+      & fu_index(met_buf, windspeed_10m_flag, pW10) == int_missing .or. &
+      & fu_index(met_buf, water_eq_snow_depth_flag, pSnow) == int_missing .or. &
+      & fu_index(met_buf, leaf_area_index_flag, pLAI) == int_missing .or. &
+      & fu_index(met_buf, fraction_of_land_flag, pLandFr) == int_missing .or. &
+      & fu_index(disp_buf, dust_emis_0_flag, pE0) == int_missing) then
+      call set_error('Missing dust meteo or the basic emission map', 'wb_dust_gpu_run')
+      return
+    endif
+    if (c_nat_wbd_run(hs, nh, real(abs(fu_sec(timestep)), c_float), c_loc(pSm(1)), c_loc(pW10(1)), &
+                    & c_loc(pSnow(1)), c_loc(pLAI(1)), c_loc(pLandFr(1)), c_loc(pE0(1))) /= 0) &
+        & call set_error('nat_wbd_run failed', 'wb_dust_gpu_run')
+  end subroutine wb_dust_gpu_run
+
 END MODULE source_terms_wind_blown_dust
 

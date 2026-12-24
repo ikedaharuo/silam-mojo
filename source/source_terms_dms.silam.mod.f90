@@ -89,6 +89,8 @@ MODULE source_terms_dms
 
   public fu_dms_emis_owned_quantity
   public compute_emission_for_dms
+  public dms_gpu_add        ! the source on the device (lib_hadv.mojo nat_dms_*)
+  public dms_gpu_run
   public init_emission_dms
   public fill_dms_src_from_namelist
   public reserve_dms_source
@@ -580,6 +582,116 @@ CONTAINS
     end do
 
   end subroutine compute_emission_for_dms
+
+
+  !*************************************************************************
+
+  subroutine dms_gpu_add(dmssrc, hs, nh, nx, ny, ifOk)
+    !
+    ! Hands the source to the device (adv/emisnat.mojo dms_kernel), at most 31 layers.
+    !
+    use, intrinsic :: iso_c_binding
+    implicit none
+    type(silam_dms_source), intent(in), target :: dmssrc
+    type(c_ptr), intent(in) :: hs, nh
+    integer, intent(in) :: nx, ny
+    logical, intent(out) :: ifOk
+
+    interface
+      function c_nat_dms_add(hs, nh, slotsp, nlev, levfr, fz, mapd, wmask, yld, sstmin) &
+                           & bind(C, name='nat_dms_add') result(r)
+        import :: c_ptr, c_int32_t, c_float
+        type(c_ptr), value :: hs, nh, slotsp, levfr, fz, mapd, wmask
+        integer(c_int32_t), value :: nlev
+        real(c_float), value :: yld, sstmin
+        integer(c_int32_t) :: r
+      end function c_nat_dms_add
+    end interface
+
+    integer(4), dimension(1), target :: slotsp
+    real(4), dimension(:), allocatable, target :: levfr, fz
+    real(4), dimension(:,:,:), allocatable, target :: mapd
+    real(4), dimension(:,:), allocatable, target :: wmask
+    integer :: nlev
+
+    ifOk = .false.
+    nlev = dmssrc%nLevsDispVert
+    if (nlev < 1 .or. nlev > 31) return
+    if (size(dmssrc%map_dms,1) /= 12 .or. size(dmssrc%map_dms,2) /= nx .or. size(dmssrc%map_dms,3) /= ny) return
+    if (size(dmssrc%water_mask,1) /= nx .or. size(dmssrc%water_mask,2) /= ny) return
+    slotsp(1) = dmssrc%ind_emis - 1
+    allocate(levfr(nlev), fz(nlev), mapd(12,nx,ny), wmask(nx,ny))
+    levfr(1:nlev) = dmssrc%levFractDispVert(1:nlev)
+    fz(1:nlev) = dmssrc%fzDisp(1:nlev)
+    mapd(:,:,:) = dmssrc%map_dms(:,:,:)
+    wmask(:,:) = dmssrc%water_mask(:,:)
+    ifOk = c_nat_dms_add(hs, nh, c_loc(slotsp), int(nlev, c_int32_t), c_loc(levfr), c_loc(fz), &
+                       & c_loc(mapd), c_loc(wmask), real(dmssrc%yield, c_float), &
+                       & real(dmssrc%sst_min, c_float)) == 0
+  end subroutine dms_gpu_add
+
+
+  !*************************************************************************
+
+  subroutine dms_gpu_run(dmssrc, met_buf, hs, nh, now, timestep)
+    !
+    ! One time step of the source on the device (meteo fields and kernel); emis_run adds it.
+    !
+    use, intrinsic :: iso_c_binding
+    implicit none
+    type(silam_dms_source), intent(in), target :: dmssrc
+    type(Tfield_buffer), pointer :: met_buf
+    type(c_ptr), intent(in) :: hs, nh
+    type(silja_time), intent(in) :: now
+    type(silja_interval), intent(in) :: timestep
+
+    interface
+      function c_nat_dms_run(hs, nh, ts, mon0, w10a, w10b, w10mode, w10wp, ssta, sstb, sstmode, sstwp) &
+                           & bind(C, name='nat_dms_run') result(r)
+        import :: c_ptr, c_int32_t, c_float
+        type(c_ptr), value :: hs, nh, w10a, w10b, ssta, sstb
+        integer(c_int32_t), value :: mon0, w10mode, sstmode
+        real(c_float), value :: ts, w10wp, sstwp
+        integer(c_int32_t) :: r
+      end function c_nat_dms_run
+    end interface
+
+    integer :: ind_sst, ind_w10m
+    type(c_ptr) :: w10a, w10b, ssta, sstb
+    integer(c_int32_t) :: w10mode, sstmode
+
+    ind_sst = fu_index(met_buf, water_surface_temp_flag)
+    ind_w10m = fu_index(met_buf, windspeed_10m_flag)
+    if (error .or. ind_sst < 1 .or. ind_w10m < 1) then
+      call set_error('Cannot find SST or 10m windspeed', 'dms_gpu_run')
+      return
+    endif
+    call p2d_ptrs(ind_w10m, w10a, w10b, w10mode)
+    call p2d_ptrs(ind_sst, ssta, sstb, sstmode)
+    if (c_nat_dms_run(hs, nh, real(abs(fu_sec(timestep)), c_float), int(fu_mon(now) - 1, c_int32_t), &
+                    & w10a, w10b, w10mode, real(met_buf%weight_past, c_float), &
+                    & ssta, sstb, sstmode, real(met_buf%weight_past, c_float)) /= 0) &
+        & call set_error('nat_dms_run failed', 'dms_gpu_run')
+
+  contains
+
+    subroutine p2d_ptrs(ind, pa, pb, mode)
+      ! fu_get_value(p2d, ..., weight_past): the present field if ready, else past and future
+      integer, intent(in) :: ind
+      type(c_ptr), intent(out) :: pa, pb
+      integer(c_int32_t), intent(out) :: mode
+      if (met_buf%p2d(ind)%present%ifReady) then
+        pa = c_loc(met_buf%p2d(ind)%present%ptr(1))
+        pb = pa
+        mode = 0
+      else
+        pa = c_loc(met_buf%p2d(ind)%past%ptr(1))
+        pb = c_loc(met_buf%p2d(ind)%future%ptr(1))
+        mode = 1
+      endif
+    end subroutine p2d_ptrs
+
+  end subroutine dms_gpu_run
 
   real function get_flux_dms(windspeed, sst, cnc_dms_water) result(flux)
     implicit none

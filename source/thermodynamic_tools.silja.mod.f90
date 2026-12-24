@@ -74,6 +74,7 @@ MODULE thermodynamic_tools
   PUBLIC fu_spechum_to_relhum
   public fu_wind_gust_10m
   public fu_effective_wind_pwr_gust
+  public get_gust_lookup_table   ! the table of fu_effective_wind_pwr_gust (GPU emission)
   public fu_fade_in
   public fu_fade_out
   public set_fade_in_out_params
@@ -2423,6 +2424,39 @@ endif
 
   !**********************************************************************
   
+  subroutine get_gust_lookup_table(fWindPower, nW, nZ, fW, fZ, fG)
+    !
+    ! Copies of the lookup table used by fu_effective_wind_pwr_gust for this wind power (made if
+    ! it does not exist yet): winds fW(nW), relative heights fZ(nZ), values fG(nW,nZ).
+    !
+    implicit none
+    real, intent(in) :: fWindPower
+    integer, intent(out) :: nW, nZ
+    real, dimension(:), allocatable, intent(out) :: fW, fZ
+    real, dimension(:,:), allocatable, intent(out) :: fG
+    integer :: iP, iPass
+
+    nW = 0
+    nZ = 0
+    do iPass = 1, 2
+      do iP = 1, wgl%nWindPwr
+        if(fWindPower .eps. wgl%fWindPwr(iP)) exit
+      end do
+      if(iP <= wgl%nWindPwr) exit
+      if(iPass == 2) return
+      call make_gust_lookup_table(fWindPower)
+      if(error)return
+    end do
+    nW = wgl%nWinds
+    nZ = wgl%nZ
+    allocate(fW(nW), fZ(nZ), fG(nW,nZ))
+    fW(1:nW) = wgl%fWind(1:nW)
+    fZ(1:nZ) = wgl%fZr(1:nZ)
+    fG(1:nW,1:nZ) = wgl%pGustVal(1:nW,1:nZ,iP)
+  end subroutine get_gust_lookup_table
+
+  !*****************************************************************
+
   real function fu_effective_wind_pwr_gust(fWind, fZ_relative, fWindPower)
     !
     ! Looks into the lookup table, returns the value if finds the table, otherwise

@@ -1203,6 +1203,7 @@ CONTAINS
       character(len=24) :: chEmCnt
       logical :: ifGpuEmis
       
+      call emis_prof_mark('start')
       ifGpuEmis = fu_gpu_emis_now()
       if (.not. ifGpuEmis .and. gpu_maps_dev) &
           & call gpu_adv_sync_maps(cld%mapConc, cld%mapPx_conc, cld%mapPy_conc, cld%mapPz_conc)
@@ -1215,6 +1216,7 @@ CONTAINS
       endif
       if (ifGpuEmis) call gpu_adv_put_maps_now(cld%mapConc, cld%mapPx_conc, cld%mapPy_conc, cld%mapPz_conc)
       chEmCnt = 'emis_reset_maps'; call stop_count(chCounterNm = chEmCnt)
+      call emis_prof_mark('reset_maps')
       if (error) return
       gpu_emis_prev = ifGpuEmis
       call set_gpu_emis_step(ifGpuEmis)
@@ -1230,6 +1232,7 @@ CONTAINS
                                   & cld%interpCoefMeteo2DispVert, cld%ifMeteo2DispVertInterp, &
                                   & tla_traj)
       call set_gpu_emis_step(.false.)
+      call emis_prof_mark('inject_tail')
       if(error)return
       if (ifGpuEmis) return    ! merged into the transport maps on the device
 
