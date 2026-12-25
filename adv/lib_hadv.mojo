@@ -17,7 +17,7 @@ from std.os import getenv
 from max.gpu import global_idx, block_idx, thread_idx, barrier
 from max.gpu.sync import syncwarp
 from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group, async_copy_wait_all
-from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer, Attribute
+from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer, Attribute, FuncAttribute
 from std.ffi import OwnedDLHandle
 from adv.fmath import cbrtf_glibc, expf_glibc, fsqrt, exp_glibc, log_glibc, XP, _f
 from adv.glibc_tables import EXP_TAB, LOG_TAB, GLIBC_TAB_N
@@ -4743,7 +4743,8 @@ def _solve(s: State, cb: CB5State, cell0: Int, ln: Int, dt: Float32) raises:
         rebind[GP](cb.garb.unsafe_ptr()), rebind[IP](cb.stat.unsafe_ptr()), rebind[GP](cb.tol.unsafe_ptr()),
         cb.hmin, dt, cb.asoa, cb.bsoa, cb.ivoc, cb.ifmt, rebind[GP](cb.garb.unsafe_ptr()), Int32(0),
         rebind[GP](cb.vol.unsafe_ptr()), rebind[DP](cb.gsum.unsafe_ptr()), Int32(1), pi, si, Int32(1),
-        grid_dim=(ln + cb.block - 1) // cb.block, block_dim=cb.block)
+        grid_dim=(ln + cb.block - 1) // cb.block, block_dim=cb.block, shared_mem_bytes=cb.smem,
+        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(UInt32(cb.smem)))
     x.enqueue_function[gsum_kernel](Int32(ln), Int32(cb.ch), rebind[GP](cb.garb.unsafe_ptr()),
                                     rebind[DP](cb.gsum.unsafe_ptr()), Int32(1 if cell0 > 0 else 0),
                                     grid_dim=Int(cb5_nvar()), block_dim=CB5_RBLOCK)
@@ -4792,14 +4793,30 @@ def ccol_run(hs: SP, cs: CSP, cbh: CB5SP, mode: Int32, dt: Float32, ch4b: Float3
         if mode != 2:
             x.enqueue_function[zero_i32](rebind[IP](c.err.unsafe_ptr()), Int32(NERRC), grid_dim=1, block_dim=32)
         var col0 = 0
+        var tp = SIMD[DType.float64, 4](0.0)    # verbose: pass 1, solver, pass 2 (with a sync after each)
+        if c.verbose:
+            x.synchronize()
+        var tl = perf_counter_ns()
         while col0 < c.ncol:
             var ncc = min(chc, c.ncol - col0)
             if mode != 2:
                 _p1(s, c, cb, col0, ncc, dt, ch4b, toa, season)
+                if c.verbose:
+                    x.synchronize()
+                    tp[0] += Float64(perf_counter_ns() - tl) / 1.0e6
+                    tl = perf_counter_ns()
             if mode == 0:
                 _solve(s, cb, col0 * c.nz, ncc * c.nz, dt)
+                if c.verbose:
+                    x.synchronize()
+                    tp[1] += Float64(perf_counter_ns() - tl) / 1.0e6
+                    tl = perf_counter_ns()
             if mode != 1:
                 _p2(s, c, cb, col0, ncc, dt)
+                if c.verbose:
+                    x.synchronize()
+                    tp[2] += Float64(perf_counter_ns() - tl) / 1.0e6
+                    tl = perf_counter_ns()
             col0 += ncc
         if mode != 1:
             _get(s, c, cb)
@@ -4808,7 +4825,8 @@ def ccol_run(hs: SP, cs: CSP, cbh: CB5SP, mode: Int32, dt: Float32, ch4b: Float3
             x.enqueue_copy(dst_ptr=rebind[IP](c.hptr(7)), src_buf=c.err)
         x.synchronize()
         if c.verbose:
-            print("ccol_run mode", mode, "ms", Float64(perf_counter_ns() - t0) / 1.0e6)
+            print("ccol_run mode", mode, "ms", Float64(perf_counter_ns() - t0) / 1.0e6, "pass1", tp[0], "solve", tp[1],
+                  "pass2", tp[2], "get", Float64(perf_counter_ns() - tl) / 1.0e6)
         return 0
     except e:
         print("ccol_run:", e)
