@@ -6552,7 +6552,7 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
        & (.not. allocated(stuff%xminus_moldiff)) .and. (.not. do_molec_diff) .and. &
        & nz <= 16 .and. nzm <= 94 .and. &
        & all(pBBuf%iBoundaryType(northern_boundary:southern_boundary) /= polar_boundary_type) .and. &
-       & pBBuf%iBoundaryType(bottom_boundary) == zero_boundary_type .and. &
+       & any(pBBuf%iBoundaryType(bottom_boundary) == (/zero_boundary_type, surface_boundary_type/)) .and. &
        & any(pBBuf%iBoundaryType(top_boundary) == (/dirichlet_boundary_type, zero_boundary_type/)) .and. &
        & all(lbound(pDispFlds%arM) == 1) .and. all(ubound(pDispFlds%arM) == (/nSp, nSrc, nz, nx, ny/))
     do iSp = 1, nSp
@@ -6562,6 +6562,22 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
       if (.not. fu_massmean_d(pDispFlds%species(deprules%indAerosolDepositing(iTmp))%mode) > 1e-9) ok = .false.
     end do
     if (.not. ok) then
+      call msg('GPU vertical not applicable, 1 = ok: wing 0, tri, forward, FWfac 1, diffusion, no cnc2m, no moldiff', &
+             & (/merge(1,0,wing_depth == 0), merge(1,0,distributor_type == advect_tri), merge(1,0,seconds > 0.), &
+             &   merge(1,0,FWfac == 1.), merge(1,0,do_vert_diff), merge(1,0,.not. defined(pCnc2m)), &
+             &   merge(1,0,.not. allocated(stuff%xminus_moldiff) .and. .not. do_molec_diff)/))
+      call msg('... levels, boundary types N S E W T B:', (/nz, nzm, pBBuf%iBoundaryType(northern_boundary), &
+             & pBBuf%iBoundaryType(southern_boundary), pBBuf%iBoundaryType(eastern_boundary), &
+             & pBBuf%iBoundaryType(western_boundary), pBBuf%iBoundaryType(top_boundary), pBBuf%iBoundaryType(bottom_boundary)/))
+      do iSp = 1, nSp
+        if (moment_z%passengers(iSp)%nPassengers /= 0) call msg('... species with passengers: ' // &
+                                                              & trim(fu_str(pDispFlds%species(iSp))))
+      end do
+      do iTmp = 1, deprules%nAerosolsDepositing
+        if (.not. fu_massmean_d(pDispFlds%species(deprules%indAerosolDepositing(iTmp))%mode) > 1e-9) &
+          & call msg('... aerosol without a diameter: ' // &
+                   & trim(fu_str(pDispFlds%species(deprules%indAerosolDepositing(iTmp)))))
+      end do
       call msg_warning('GPU vertical advection not applicable (MPI, poles, cnc2m, molecular diffusion, ' // &
                      & 'passengers, FWfac, no diffusion, too many levels): using the CPU', sub_name)
       vadv_mode = 0
