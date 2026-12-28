@@ -11,7 +11,7 @@ GPU (Mojo) versions of the compute-heavy processes of [SILAM](https://github.com
 | `forecast/` | Forecast chain: GFS and FMI download, WPS, mini-WRF, SILAM, report |
 | `tools/`, `test/` | Comparison tools and solver tests |
 
-Two companions are needed: the `gpu-chem` branch of SILAM, which calls this library, and mini-WRF, which supplies the weather and the Mojo environment.
+Two companions are needed: SILAM with the calls to this library, in the [`gpu-chem`](https://github.com/ikedaharuo/silam-mojo/tree/gpu-chem) branch of this repository, and mini-WRF, which supplies the weather and the Mojo environment.
 
 ## Speed
 

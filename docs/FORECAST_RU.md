@@ -35,7 +35,7 @@ FMI, глобальный SILAM ──► границы и начальные �
 ### 2.2. Библиотека для видеокарты
 
 ```bash
-git clone <адрес репозитория silam-gpu> ~/silam/silam-gpu
+git clone https://github.com/ikedaharuo/silam-mojo.git ~/silam/silam-gpu
 cd ~/silam/silam-gpu && mkdir -p build
 source ~/projects/mini-wrf/.venv/bin/activate
 mojo build --fp-mode contract=off -I . -I chem --emit shared-lib adv/lib_hadv.mojo -o build/libhadv.so
@@ -51,7 +51,7 @@ gcc -shared -fPIC -O2 tools/nodump.c -o build/libnodump.so
 ```bash
 ~/wrf/bin/micromamba create -y -p ~/silam/env -c conda-forge gfortran=15 gcc=15 gxx=15 make perl python eccodes \
     "netcdf-fortran=*=nompi*" "libnetcdf=*=nompi*" "hdf5=*=nompi*" "libblas=*=*openblas" liblapack bzip2 proj
-git clone -b gpu-chem <адрес репозитория SILAM> ~/silam/silam-v6_1-20260406
+git clone -b gpu-chem https://github.com/ikedaharuo/silam-mojo.git ~/silam/silam-v6_1-20260406
 cd ~/silam/silam-v6_1-20260406/source
 export PATH=~/silam/env/bin:$PATH
 echo "SE=conda" > DefaultSetup
