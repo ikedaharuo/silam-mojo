@@ -1186,7 +1186,8 @@ CONTAINS
 
   subroutine total_from_p_src_descr_unit(p_src, &                   ! mandatory, input
                                        & amounts, &                 ! mandatory, output
-                                       & start_, duration_, layer_) ! optional, input
+                                       & start_, duration_, layer_, & ! optional, input
+                                       & ifTimeVarCoef_)           ! optional, input
     !
     ! Returns the amount of the released material IN DESCRIPTOR UNIT starting from 
     ! start during the duration time interval.
@@ -1212,6 +1213,7 @@ CONTAINS
     type(silja_time), intent(in), optional :: start_
     type(silja_interval), intent(in), optional :: duration_
     type(silja_level), intent(in), optional :: layer_  ! if defined, include only fraction emitted in it
+    logical, intent(in), optional :: ifTimeVarCoef_    ! .false.: the caller applies the hour/day/month indices
 
     ! Local variables
     integer :: iSlot, iStartSlot, iEndSlot, iTmp, iDescr, iCell
@@ -1220,9 +1222,12 @@ CONTAINS
     type(silja_time) :: start, start_integr, end_integr, startTmp, endTmp, timeTmp, timeTmpLocal
     type(silja_interval) :: duration, timeStep
     type(silja_interval) :: myTZoffset ! Offset from UTC
-    logical :: ifSlotRateVary
+    logical :: ifSlotRateVary, ifTimeVarCoef
     real, dimension(:), pointer :: fCells
     type(silja_level) :: layer
+
+    ifTimeVarCoef = p_src%ifUseTimeVarCoef
+    if(present(ifTimeVarCoef_)) ifTimeVarCoef = ifTimeVarCoef .and. ifTimeVarCoef_
 
     !
     ! Time period for integration, then start and end slots
@@ -1346,7 +1351,7 @@ CONTAINS
       ! Here we can finally decide on the integration procedure - along one of the four
       ! options outlined above in the function description. See notebook 11, p.24.
       !
-      if(ifSlotRateVary .and. p_src%ifUseTimeVarCoef)then  !-------------------- all dynamic
+      if(ifSlotRateVary .and. ifTimeVarCoef)then  !-------------------- all dynamic
         !
         ! The most-difficult case. Everything varies, have to go cell-by-cell and hour-by-hour
         ! (or day-by-day, if hourly variation is void). Case 3 of the above function description
@@ -1423,7 +1428,7 @@ CONTAINS
           return
         endif
 
-      elseif(p_src%ifUseTimeVarCoef)then !----------------------------------------- slot rates const
+      elseif(ifTimeVarCoef)then !----------------------------------------- slot rates const
         !
         ! Slot-wise rates are constant but time variation coefficients are non-unity. Case 1 in
         ! the function description. Go hour by hour or day by day
@@ -3098,7 +3103,8 @@ call msg('Enlarging the number of particles, 1:',  lpset%nop + max(lpset%nop*5/4
     !
     call total_from_p_src_descr_unit(p_src, &
                                    & fMassTimeCommon, &
-                                   & timeStart, timeEnd - timeStart) !, &
+                                   & timeStart, timeEnd - timeStart, &
+                                   & ifTimeVarCoef_ = .false.) !, &  ! indices are applied below, once
 !                                     & fu_level(dispersion_vertical,iLev))
     !
     ! If zero emission, nothing to emit...
@@ -3109,7 +3115,7 @@ call msg('Enlarging the number of particles, 1:',  lpset%nop + max(lpset%nop*5/4
     endif
     ifFound = .true.
     !
-    ! The above function ignores the temporal variation. Have to include it here
+    ! The above call leaves out the temporal variation. Have to include it here
     !
     
     ! What time is now?
