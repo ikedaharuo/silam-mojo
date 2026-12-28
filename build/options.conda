@@ -1,5 +1,10 @@
 ARCH = linux_gnu
 
+# Paths: override on the command line or in the environment, e.g.  make SILAM_ENV=/opt/silam/env
+SILAM_ENV ?= $(HOME)/silam/env
+SILAM_GPU ?= $(HOME)/silam/silam-gpu
+MINIWRF ?= $(HOME)/projects/mini-wrf
+
 F90C = gfortran
 #TESTOPTIONS = -D ONES_TEST # Init massmap from cellmass before first adv step 
 TESTOPTIONS = 
@@ -11,7 +16,7 @@ FIXED = -ffixed-form
 PREPROCESS = -x f95-cpp-input  -D WITH_BZIP2 -DUSE_PROJ6
 FFLAGS = $(OPTIMIZATION) $(DEBUG) $(TESTOPTIONS) $(INCLUDE) -ffree-line-length-none
 #FFLAGS = $(OPTIMIZATION) $(DEBUG) $(TESTOPTIONS)  $(INCLUDE) -ffree-line-length-none -fbacktrace -msse4.2 #-fdefault-real-8
-INCLUDE = -I$(OBJDIR) -I$(HOME)/silam/env/include
+INCLUDE = -I$(OBJDIR) -I$(SILAM_ENV)/include
 
 # netcdf install directory
 NCDIR =
@@ -21,9 +26,9 @@ GRDIR =
 # Libraries passed to ifort
 SILAM_LIBS = 
 # Libraries given as linker options
-LFLAGS = -L$(HOME)/silam/env/lib -Wl,-rpath,$(HOME)/silam/env/lib -fopenmp -llapack -lblas -llapack -leccodes  -leccodes_f90 -lnetcdff -lnetcdf  -lbz2 -lproj $(GPULIBS)
+LFLAGS = -L$(SILAM_ENV)/lib -Wl,-rpath,$(SILAM_ENV)/lib -fopenmp -llapack -lblas -llapack -leccodes  -leccodes_f90 -lnetcdff -lnetcdf  -lbz2 -lproj $(GPULIBS)
 
 # silam-gpu (Mojo) chemistry library and its runtime
-GPUDIR = $(HOME)/silam/silam-gpu/build
-MODULARLIB = $(HOME)/projects/mini-wrf/.venv/lib/python3.12/site-packages/modular/lib
+GPUDIR = $(SILAM_GPU)/build
+MODULARLIB = $(MINIWRF)/.venv/lib/python3.12/site-packages/modular/lib
 GPULIBS = -L$(GPUDIR) -lhadv -Wl,-rpath,$(GPUDIR) -Wl,-rpath-link,$(MODULARLIB) -Wl,-rpath,$(MODULARLIB)
