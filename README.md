@@ -1,8 +1,43 @@
 # silam-gpu
 
-GPU (Mojo) versions of SILAM's compute-heavy processes, coupled to the Fortran model through a C ABI.
+GPU (Mojo) versions of the compute-heavy processes of [SILAM](https://github.com/fmidev/silam-model) v6.1, the chemistry-transport model of the Finnish Meteorological Institute, coupled to the Fortran model through a C ABI. The repository also holds a one-command weather and air-quality forecast for Uzbekistan.
 
-## Stage 1: CB5_SOA gas-phase chemistry
+**Прогноз для Узбекистана: установка, запуск, результаты — [docs/FORECAST_RU.md](docs/FORECAST_RU.md)**
+
+| Path | What |
+|---|---|
+| `adv/` | Transport, deposition, emission, column chemistry, natural sources; `lib_hadv.mojo` is the library SILAM links |
+| `chem/`, `gen/` | CB5_SOA solver and the generator that translates SILAM's KPP code |
+| `forecast/` | Forecast chain: GFS and FMI download, WPS, mini-WRF, SILAM, report |
+| `tools/`, `test/` | Comparison tools and solver tests |
+
+Two companions are needed: the `gpu-chem` branch of SILAM, which calls this library, and mini-WRF, which supplies the weather and the Mojo environment.
+
+## Speed
+
+Intel i7-14700K (28 threads) and RTX 5070 Ti 16 GB, fast mode, wall time including input and output.
+
+| Case | CPU | GPU |
+|---|---|---|
+| Europe, 700 x 420 cells, 0.1 deg, 24 h, full chemistry | 2603 s | 946 s |
+| the same without writing output | 1884 s | 327 s |
+| Uzbekistan, 175 x 85 cells, 0.1 deg, 24 h, zero boundaries | 261 s | 203 s |
+
+## Build
+
+```bash
+source ~/projects/mini-wrf/.venv/bin/activate          # Mojo 1.2 / MAX
+mkdir -p build
+mojo build --fp-mode contract=off -I . -I chem --emit shared-lib adv/lib_hadv.mojo -o build/libhadv.so
+```
+
+SILAM (branch `gpu-chem`) links `build/libhadv.so`, see `build/options.conda` there. The run-time switches are listed in section 6 of the guide.
+
+## Licence
+
+GPL-3.0, see [LICENSE](LICENSE): the kernels are translated from SILAM, which is GPL-3.0.
+
+## CB5_SOA gas-phase chemistry
 
 | Path | What |
 |---|---|
@@ -12,17 +47,13 @@ GPU (Mojo) versions of SILAM's compute-heavy processes, coupled to the Fortran m
 | `test/` | Dump reader, GPU-vs-Fortran checks, standalone Fortran reference of SILAM's own KPP code. |
 | `tools/cmp_silam_nc.py` | Compares two SILAM NetCDF output directories. |
 
-### Build
+### Regenerate the solver
 
 ```bash
-source ~/projects/mini-wrf/.venv/bin/activate          # Mojo 1.2 / MAX
 python3 gen/kpp2mojo.py <silam>/source cbm5_SOA chem/kpp_cbm5_soa.mojo <silam>/source/cbm5_SOA_gpu_photo.inc
-mojo build --emit shared-lib -I chem chem/lib_cbm5_soa.mojo -o build/libcb5.so
 ```
 
 Optional `-D CB5_FAST_RATES` computes exp/pow/log10 of the rate constants in float32. It is not faster on the RTX 5070 Ti.
-
-SILAM (branch `gpu-chem`) links `build/libcb5.so` (see `build/options.conda`, `GPULIBS`).
 
 ### Run
 
@@ -30,7 +61,7 @@ SILAM (branch `gpu-chem`) links `build/libcb5.so` (see `build/options.conda`, `G
 
 `CB5_VERBOSE=1` prints the transfer and kernel times of every call.
 
-`transform_maps` then runs in two passes:
+Without `SILAM_GPU_CHEMCOL=1`, `transform_maps` runs in passes, with the columns prepared on the CPU:
 1. Every cell is prepared on the CPU exactly as before (meteo, photolysis, DMAT, fixed species) and packed into pinned host memory.
 2. The GPU integrates all cells at once.
 3. Pass 2 unpacks and continues on the CPU: negativity handling, aerosol dynamics, scavenging.

@@ -2,3 +2,4 @@ build/
 __pycache__/
 test/fref/
 *.bin
+forecast/paths.local.sh
