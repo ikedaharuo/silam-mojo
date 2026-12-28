@@ -1,7 +1,7 @@
 #!/bin/bash
 # Готовит рабочую папку SILAM ($RUN_DIR): ссылки на карты FMI и на выбросы. Ничего не перезаписывает.
 #   setup_run_dir.sh <папка архива EU_TEST от FMI> <папка emissions с silam_src/*.src>
-. "$(dirname "$0")/paths.sh"
+. "$(dirname "$(readlink -f "$0")")/paths.sh"
 [ $# -eq 2 ] || { sed -n '2,3p' "$0"; exit 1; }
 A=$(cd "$1" && pwd) && E=$(cd "$2" && pwd) || exit 1; bad=0
 for f in emis/dust-simple/src_simple_dust_v3.ini emis/bio_voc/src_bio_voc.ini emis/soil_NO/src_soil_NO_v1.ini emis/sslt/src_sea_salt_global.ini emis/sslt/salinity_map_global_1deg.fld_water_salinity.grads.super_ctl \
